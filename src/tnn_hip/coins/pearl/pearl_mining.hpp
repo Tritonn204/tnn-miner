@@ -13,7 +13,7 @@ struct GPUSubmitEntry;
 namespace tnn::pearl {
 
 enum class ExecutionMode { Mining, Validation, Benchmark };
-enum class Backend { Rdna3, Rdna4, PortableSimt, Cdna };
+enum class Backend { Rdna3, Rdna4, PortableSimt, Cdna, NvidiaSm89 };
 // Passed into the algorithm factory; test settings never mutate a live worker.
 struct ExecutionOptions {
     ExecutionMode mode = ExecutionMode::Mining;

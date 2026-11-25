@@ -5,7 +5,11 @@
 #include <tnn_hip/common/gpu_algo_impl.hpp>
 #include <tnn_log.hpp>
 #include <chrono>
+#include <cstdio>
+#include <cstdlib>
+#include <optional>
 #include <stdexcept>
+#include <string_view>
 
 namespace tnn::pearl {
 namespace {
@@ -35,6 +39,34 @@ JobSnapshot offline_job(native::Shape shape, bool easy) {
 void require(bool condition, const char *message) {
     if (!condition)
         throw std::runtime_error(message);
+}
+
+struct RectangularCase {
+    std::string_view id;
+    unsigned depth;
+    unsigned certificate;
+};
+
+constexpr RectangularCase rectangular_cases[] = {
+    {"rect-k4096-v2", 4096, 2},
+    {"rect-k4096-v3", 4096, 3},
+    {"rect-k8192-v2", 8192, 2},
+    {"rect-k8192-v3", 8192, 3},
+};
+
+std::optional<RectangularCase> selected_rectangular_case() {
+    const char *selected = std::getenv("TNN_PEARL_HIP_TEST_CASE");
+    if (!selected || !*selected)
+        return std::nullopt;
+    for (const auto &test_case : rectangular_cases)
+        if (test_case.id == selected)
+            return test_case;
+    throw std::invalid_argument("Unknown TNN_PEARL_HIP_TEST_CASE");
+}
+
+void phase(std::string_view test_case, const char *name) {
+    TNN_LOG_INFO("[PEARL-HIP-TEST][%.*s] %s\n", int(test_case.size()), test_case.data(), name);
+    fflush(stdout);
 }
 
 void test_tune_cache_contract(int device) {
@@ -111,7 +143,24 @@ void test_tune_cache_contract(int device) {
 } // namespace
 
 int test_pearl_hip() {
-    try { return test_pearl_device(pearl_selected_device()); }
+    try {
+        const char *selected = std::getenv("TNN_PEARL_HIP_TEST_CASE");
+        if (selected && std::string_view(selected) == "health") {
+            const int device = pearl_selected_device();
+            oroDeviceProp_t properties{};
+            require(oroGetDeviceProperties(&properties, tnn_get_device(device)) == oroSuccess,
+                    "Pearl isolation health: device query failed");
+            oroCtx context = nullptr;
+            require(oroCtxCreate(&context, 0, tnn_get_device(device)) == oroSuccess,
+                    "Pearl isolation health: context create failed");
+            const auto sync = oroDeviceSynchronize();
+            (void)oroCtxDestroy(context);
+            require(sync == oroSuccess, "Pearl isolation health: device synchronize failed");
+            TNN_LOG_INFO("[PEARL-HIP-TEST] HEALTH PASS: GPU context and synchronization available\n");
+            return 0;
+        }
+        return test_pearl_device(pearl_selected_device());
+    }
     catch (const std::exception& error) {
         TNN_LOG_ERROR("\n[PEARL-HIP-TEST] %s\n", error.what());
         return 1;
@@ -125,6 +174,7 @@ int test_pearl_device(int device) {
 int test_pearl_device(int device, const ExecutionOptions& selected) {
     try {
         require(!g_autotune_stop.load(std::memory_order_relaxed), "Pearl qualification cancelled");
+        const auto isolated_case = selected_rectangular_case();
         const auto backend = selected.backend;
         const auto recipe = selected.recipe;
         TNN_LOG_INFO("\n[PEARL-HIP-TEST] Production preparation, jackpots and proofs (offline)\n");
@@ -139,63 +189,94 @@ int test_pearl_device(int device, const ExecutionOptions& selected) {
                 "Refinement lost intermediate shapes");
         require(!tuning::supported({8192, 8192, 16384, native::CandidateLayout::native_4x32}),
                 "Unqualified K accepted by tuner");
-        // Two independent A operands exercise batch isolation without turning
-        // the exhaustive CPU proof check into a full mining-size workload.
         ExecutionOptions options{ExecutionMode::Validation, {256, 256, 2048}, 512, 2};
         options.backend = backend;
         options.recipe = recipe;
         options.architecture = selected.architecture;
-        GPUAlgorithm algorithm(pearl_gpu_config(options));
-        require(algorithm.initialize(device), "Pearl validation initialization failed");
-        if (selected.architecture == "gfx1100" && backend == Backend::Rdna3) test_tune_cache_contract(device);
-        auto job = offline_job(options.shape, true);
-        for (unsigned attempt = 0; attempt < 4; ++attempt) {
-            require(!g_autotune_stop.load(std::memory_order_relaxed), "Pearl qualification cancelled");
-            // Exercise independent attempts, a target update and the dev cache.
-            if (attempt == 2) {
-                job.raw_target[29] /= 2;
-                job.job_id_str = "offline-retarget";
+        if (!isolated_case) {
+            // Two independent A operands exercise batch isolation without turning
+            // the exhaustive CPU proof check into a full mining-size workload.
+            GPUAlgorithm algorithm(pearl_gpu_config(options));
+            require(algorithm.initialize(device), "Pearl validation initialization failed");
+            if (selected.architecture == "gfx1100" && backend == Backend::Rdna3)
+                test_tune_cache_contract(device);
+            auto job = offline_job(options.shape, true);
+            for (unsigned attempt = 0; attempt < 4; ++attempt) {
+                require(!g_autotune_stop.load(std::memory_order_relaxed), "Pearl qualification cancelled");
+                // Exercise independent attempts, a target update and the dev cache.
+                if (attempt == 2) {
+                    job.raw_target[29] /= 2;
+                    job.job_id_str = "offline-retarget";
+                }
+                if (attempt == 3) {
+                    job.is_dev = true;
+                    job.connection_generation = 2;
+                    job.work_template[0] ^= 1;
+                    job.job_id_str = "offline-dev";
+                }
+                algorithm.set_job_snapshot(job);
+                const auto batch = algorithm.mine_batch(attempt, options.batch_size);
+                require(batch.count == options.batch_size &&
+                            batch.work_multiplier == options.shape.macs(),
+                        "Incorrect work accounting");
+                const auto winners = pearl_validate_batch(batch, true);
+                require(winners > 0, "Validation fixture found no winners");
+                TNN_LOG_INFO("[PEARL-HIP-TEST] batch=%u candidates=1024 winners=%zu CPU/GPU/proof "
+                             "checks passed\n",
+                             attempt, winners);
             }
-            if (attempt == 3) {
-                job.is_dev = true;
-                job.connection_generation = 2;
-                job.work_template[0] ^= 1;
-                job.job_id_str = "offline-dev";
-            }
-            algorithm.set_job_snapshot(job);
-            const auto batch = algorithm.mine_batch(attempt, options.batch_size);
-            require(batch.count == options.batch_size &&
-                        batch.work_multiplier == options.shape.macs(),
-                    "Incorrect work accounting");
-            const auto winners = pearl_validate_batch(batch, true);
-            require(winners > 0, "Validation fixture found no winners");
-            TNN_LOG_INFO("[PEARL-HIP-TEST] batch=%u candidates=1024 winners=%zu CPU/GPU/proof "
-                         "checks passed\n",
-                         attempt, winners);
+            algorithm.cleanup();
         }
-        algorithm.cleanup();
 
         // Cover the production K and a non-power-of-two Merkle tree. Both
         // certificate versions must agree with the independent CPU reference.
         for (unsigned depth : {4096u, 8192u}) {
           for (unsigned version : {2u, 3u}) {
+            const RectangularCase *test_case = nullptr;
+            for (const auto &candidate : rectangular_cases)
+                if (candidate.depth == depth && candidate.certificate == version)
+                    test_case = &candidate;
+            if (isolated_case && isolated_case->id != test_case->id)
+                continue;
             require(!g_autotune_stop.load(std::memory_order_relaxed), "Pearl qualification cancelled");
-            ExecutionOptions rectangular{ExecutionMode::Validation, {384, 256, depth}, 768, 1};
+            const unsigned rows = backend == Backend::NvidiaSm89 ? 768 : 384;
+            const unsigned expected = rows * 2;
+            ExecutionOptions rectangular{ExecutionMode::Validation, {rows, 256, depth}, expected, 1};
             rectangular.backend = options.backend;
             rectangular.recipe = recipe;
             rectangular.architecture = selected.architecture;
-            GPUAlgorithm check(pearl_gpu_config(rectangular));
-            require(check.initialize(device), "Pearl rectangular initialization failed");
+            const std::string case_id(test_case->id);
+            phase(case_id, "initialize.begin");
+            {
+                GPUAlgorithm check(pearl_gpu_config(rectangular));
+                require(check.initialize(device), "Pearl rectangular initialization failed");
+                phase(case_id, "initialize.end");
 
-            auto rectangular_job = offline_job(rectangular.shape, true);
-            rectangular_job.pearl_cert_version = version;
-            check.set_job_snapshot(rectangular_job);
+                auto rectangular_job = offline_job(rectangular.shape, true);
+                rectangular_job.pearl_cert_version = version;
+                phase(case_id, "set_job.begin");
+                check.set_job_snapshot(rectangular_job);
+                phase(case_id, "set_job.end");
 
-            const auto batch = check.mine_batch(0, rectangular.batch_size);
-            require(pearl_validate_batch(batch, true) == 768,
-                    "Incomplete rectangular candidate coverage");
-            TNN_LOG_INFO("[PEARL-HIP-TEST] 384x256x%u cert=%u candidates=768 passed\n", depth, version);
+                phase(case_id, "mine_batch.begin");
+                const auto batch = check.mine_batch(0, rectangular.batch_size);
+                phase(case_id, "mine_batch.end");
+                phase(case_id, "proof_validation.begin");
+                require(pearl_validate_batch(batch, true) == expected,
+                        "Incomplete rectangular candidate coverage");
+                phase(case_id, "proof_validation.end");
+                phase(case_id, "cleanup.begin");
+            }
+            phase(case_id, "cleanup.end");
+            TNN_LOG_INFO("[PEARL-HIP-TEST] %ux256x%u cert=%u candidates=%u passed\n",
+                         rows, depth, version, expected);
           }
+        }
+
+        if (isolated_case) {
+            TNN_LOG_INFO("[PEARL-HIP-TEST] PASS: isolated case %.*s\n",
+                         int(isolated_case->id.size()), isolated_case->id.data());
+            return 0;
         }
 
         // Six tile columns exercise the native grouped traversal's final strip.

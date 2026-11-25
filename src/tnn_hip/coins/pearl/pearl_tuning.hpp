@@ -44,6 +44,7 @@ inline int engine_code(const ExecutionOptions& options) {
     case Backend::Rdna4: return 4;
     case Backend::PortableSimt: return 1;
     case Backend::Cdna: return 2;
+    case Backend::NvidiaSm89: return 5;
     }
     throw std::invalid_argument("Unknown Pearl engine");
 }

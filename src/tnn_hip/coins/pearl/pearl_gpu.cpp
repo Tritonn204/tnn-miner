@@ -2,6 +2,7 @@
 #include "pearl_share_audit.hpp"
 #include "pearl_validation.hpp"
 #include "pearl_arch.hpp"
+#include <tnn_hip/crypto/iris/gemm/nvidia/packed_layout.hpp>
 #include "pearl_logging.hpp"
 #include "test_pearl_hip.h"
 #include <tnn_hip/common/gpu_algo.hpp>
@@ -18,18 +19,26 @@
 #include "pearl_prepare_source.hpp"
 #include "pearl_batch_prepare_source.hpp"
 #include "iris_embedded_headers.hpp"
+#ifdef TNN_PEARL_CUDA_AOT
+#include "pearl_cuda_aot.hpp"
+#endif
 #include <tnn_hip/common/gpu_rtc.hpp>
 
 #include <bit>
 #include <chrono>
+#include <cstdlib>
 #include <random>
 #include <set>
+#include <string_view>
 #include <thread>
 #include <deque>
 #include <condition_variable>
 #include <functional>
 
 namespace tnn::pearl {
+#ifdef TNN_PEARL_CUDA_AOT
+bool cuda_dynamic_shared(void* function, int bytes);
+#endif
 namespace {
 
 using Clock = std::chrono::steady_clock;
@@ -39,6 +48,28 @@ static_assert(std::endian::native == std::endian::little);
 // after a driver, executable or kernel change. Normal gfx1100 bypasses this.
 std::mutex qualification_mutex;
 std::set<std::tuple<int, std::string, Backend, unsigned>> qualified_devices;
+
+enum class PearlBLayout { Linear, K32Panel };
+
+bool k32_panel_candidate(const ExecutionOptions &options) {
+    return options.backend == Backend::Rdna3 && options.architecture == "gfx1100";
+}
+
+PearlBLayout pearl_b_layout(const ExecutionOptions &options) {
+    if (!k32_panel_candidate(options))
+        return PearlBLayout::Linear;
+    // Keep the test override available to validation and full-path benchmarks,
+    // but never let a process environment change the mining layout.
+    if (options.mode == ExecutionMode::Mining)
+        return PearlBLayout::K32Panel;
+
+    const char *override_layout = std::getenv("TNN_PEARL_TEST_B_LAYOUT");
+    if (!override_layout || !*override_layout || std::string_view(override_layout) == "panel")
+        return PearlBLayout::K32Panel;
+    if (std::string_view(override_layout) == "linear")
+        return PearlBLayout::Linear;
+    throw std::invalid_argument("TNN_PEARL_TEST_B_LAYOUT must be 'panel' or 'linear'");
+}
 
 void checked(oroError_t error, const char *operation) {
     if (error != oroSuccess) {
@@ -96,6 +127,8 @@ struct Buffer {
     }
 };
 
+#include "pearl_nvidia.inc"
+
 struct PreparedMatrix {
     Buffer base, tree, seed, dense, pairs, sample_rows, sampled;
     std::vector<size_t> offsets;
@@ -132,6 +165,8 @@ struct Preparation {
     std::vector<size_t> template_offsets;
     native::Identity base_identity;
     bool ready = false;
+    bool packed_nvidia = false;
+    bool panel_b = false;
     template <class... Args>
     void launch(const char *name, uint32_t count, oroStream_t stream, Args... args) {
         void *arguments[] = {&args...};
@@ -140,24 +175,41 @@ struct Preparation {
                 name);
     }
 
-    void initialize(native::Shape shape, int device) {
-        auto compiled = RTCCompiler::instance().compile_from_source(
-            std::string(
-                hip_pearl_prepare_source::SRC_TNN_HIP_CRYPTO_PEARL_PEARL_PREPARE_HIP_SOURCE) +
-                std::string(hip_pearl_batch_prepare_source::
-                                SRC_TNN_HIP_CRYPTO_PEARL_PEARL_BATCH_PREPARE_HIP_SOURCE),
-            "pearl_prepare.hip", "pearl_prepare_base",
-            {"-O3", "-std=c++20",
-             "-DPEARL_BASE_VALUE=" + std::to_string(native::mining_base_value)}, device);
-        module = compiled.module;
+    void initialize(native::Shape shape, int device, bool use_panel_b,
+                    oroModule_t cuda_module = nullptr) {
+        panel_b = use_panel_b;
+        if (cuda_module) {
+            module = cuda_module;
+            packed_nvidia = true;
+        } else {
+            auto compiled = RTCCompiler::instance().compile_from_source(
+                std::string(
+                    hip_pearl_prepare_source::SRC_TNN_HIP_CRYPTO_PEARL_PEARL_PREPARE_HIP_SOURCE) +
+                    std::string(hip_pearl_batch_prepare_source::
+                                    SRC_TNN_HIP_CRYPTO_PEARL_PEARL_BATCH_PREPARE_HIP_SOURCE),
+                "pearl_prepare.hip", "pearl_prepare_base",
+                {"-O3", "-std=c++20",
+                 "-DPEARL_BASE_VALUE=" + std::to_string(native::mining_base_value)}, device);
+            module = compiled.module;
+        }
         for (const auto *name :
              {"pearl_prepare_leaves", "pearl_prepare_parents",
               "pearl_prepare_seed", "pearl_prepare_dense", "pearl_prepare_sparse",
               "pearl_prepare_materialize", "pearl_prepare_gather", "pearl_batch_paths",
               "pearl_batch_sparse", "pearl_batch_materialize"}) {
             oroFunction_t function;
-            checked(oroModuleGetFunction(&function, module, name), "Preparation entry point");
+            const char* entry = cuda_module && std::string_view(name) == "pearl_batch_materialize"
+                ? "pearl_nvidia_batch_materialize" : name;
+            if (cuda_module && std::string_view(name) == "pearl_prepare_materialize")
+                entry = "pearl_nvidia_materialize_b";
+            checked(oroModuleGetFunction(&function, module, entry), "Preparation entry point");
             kernels[name] = function;
+        }
+        if (panel_b) {
+            oroFunction_t function;
+            checked(oroModuleGetFunction(&function, module, "pearl_prepare_materialize_b_k32"),
+                    "K32 panel B preparation entry point");
+            kernels["pearl_prepare_materialize_b_k32"] = function;
         }
         job_key.allocate(32);
         b.allocate(shape.n, shape.k);
@@ -174,7 +226,7 @@ struct Preparation {
     // B is job-stable. Unlike fresh A, it is built once when the channel's
     // immutable job identity changes, not once per GEMM or batch.
     void prepare_b(oroStream_t stream) {
-        const uint32_t bytes = b.rows * b.k;
+        const size_t bytes = size_t(b.rows) * b.k;
 
         // The base is constant, not the GEMM operand: the job-bound seed and
         // required noise below still change with each immutable job identity.
@@ -199,7 +251,9 @@ struct Preparation {
                0u);
         launch("pearl_prepare_sparse", b.k / 8, stream, b.seed.data(), b.pairs.data(), b.k, 0u);
 
-        launch("pearl_prepare_materialize", bytes, stream, b.base.data(), b.dense.data(),
+        launch(panel_b ? "pearl_prepare_materialize_b_k32" : "pearl_prepare_materialize",
+               packed_nvidia ? 4096u * 128 : uint32_t(bytes),
+               stream, b.base.data(), b.dense.data(),
                b.pairs.data(), b_operand.data(), b.rows, b.k, 0u);
     }
 
@@ -219,7 +273,27 @@ struct Preparation {
                     reference.layers()[level].size() * 32);
         }
         compare(matrix.seed.data(), seed.data(), 32);
-        compare(operand.data(), materialized.data(), materialized.size());
+        if (packed_nvidia) {
+            std::vector<uint8_t> bytes(operand.size);
+            checked(oro_safe_memcpy(bytes.data(), operand.data(), bytes.size(), oroMemcpyDeviceToHost),
+                    "Read packed preparation check");
+            for (unsigned row = 0; row < matrix.rows; ++row)
+                for (unsigned col = 0; col < matrix.k; ++col)
+                    if (bytes[tnn::hip::iris::gemm::nvidia::Interleaved32::offset(row, col, matrix.rows)] !=
+                        uint8_t(materialized[size_t(row) * matrix.k + col]))
+                        throw std::runtime_error("Packed GPU B differs from native reference");
+        } else if (panel_b) {
+            std::vector<uint8_t> bytes(operand.size);
+            checked(oro_safe_memcpy(bytes.data(), operand.data(), bytes.size(), oroMemcpyDeviceToHost),
+                    "Read K32 panel B preparation check");
+            for (unsigned row = 0; row < matrix.rows; ++row)
+                for (unsigned col = 0; col < matrix.k; ++col) {
+                    const size_t offset = (size_t(row / 128) * (matrix.k / 32) + col / 32) * 4096 +
+                                          (row % 128) * 32 + col % 32;
+                    if (bytes[offset] != uint8_t(materialized[size_t(row) * matrix.k + col]))
+                        throw std::runtime_error("K32 panel GPU B differs from native reference");
+                }
+        } else compare(operand.data(), materialized.data(), materialized.size());
         for (const auto *buffer : {&matrix.base, &matrix.tree, &matrix.seed,
                                    &matrix.dense, &matrix.pairs})
             buffer->check_guards();
@@ -248,7 +322,8 @@ struct State {
     explicit State(const ExecutionOptions &options)
         : shape(options.shape), capacity(options.winner_capacity),
           validation(options.mode == ExecutionMode::Validation), batch_size(options.batch_size),
-          backend(options.backend), tile_n(pearl_tile_n(options)) {
+          backend(options.backend), tile_n(pearl_tile_n(options)),
+          panel_b(pearl_b_layout(options) == PearlBLayout::K32Panel) {
     }
     const native::Shape shape;
     const uint32_t capacity;
@@ -256,6 +331,7 @@ struct State {
     const unsigned batch_size;
     const Backend backend;
     const unsigned tile_n;
+    const bool panel_b;
     int device = 0;
     uint64_t launches = 0;
     uint64_t completed = 0;
@@ -265,6 +341,7 @@ struct State {
     native::Digest session_seed{};
     native::Identity current_identity;
     // User and dev jobs retain separate dependency caches across fee switches.
+    std::unique_ptr<NvidiaPipeline> nvidia;
     std::array<std::unique_ptr<Preparation>, 2> preparation;
     Buffer a, target, winners, result, patches, paths, seeds, pairs;
 };
@@ -289,6 +366,7 @@ struct Evidence : GPUBatchEvidence {
 } // namespace
 
 AlgoConfig pearl_gpu_config(ExecutionOptions options) {
+    const bool nvidia = options.backend == Backend::NvidiaSm89;
     const bool rdna4 = options.backend == Backend::Rdna4;
     const bool portable = options.backend == Backend::PortableSimt;
     const bool cdna = options.backend == Backend::Cdna;
@@ -297,6 +375,8 @@ AlgoConfig pearl_gpu_config(ExecutionOptions options) {
         throw std::invalid_argument("Invalid Pearl backend recipe");
     options.shape.layout = native::CandidateLayout::native_4x32;
     options.shape.validate();
+    if (nvidia && options.shape.m % 256)
+        throw std::invalid_argument("Pearl SM89 requires M divisible by 256");
     if (!options.batch_size || options.batch_size > 32)
         throw std::invalid_argument("Pearl batch must contain 1 through 32 attempts");
     if (!options.winner_capacity)
@@ -309,15 +389,38 @@ AlgoConfig pearl_gpu_config(ExecutionOptions options) {
     config.source =
         hip_pearl_iris_qualified_source::SRC_TNN_HIP_CRYPTO_PEARL_NATIVE128_RTC_HIP_SOURCE;
     config.kernel_names = {"pearl_iris_fused", "pearl_iris_raw", "pearl_iris_diagnostic"};
-    if (options.backend == Backend::Rdna3 && options.mode == ExecutionMode::Validation) {
-        config.kernel_names.push_back("pearl_iris_validation_raw");
-        config.source_transform_fn = [](const std::string& source, int) {
-            return "#define PEARL_VALIDATION_OUTPUT 1\n" + source;
+    if (options.backend == Backend::Rdna3 &&
+        (options.mode == ExecutionMode::Validation || options.mode == ExecutionMode::Benchmark)) {
+        const bool validation_mode = options.mode == ExecutionMode::Validation;
+        if (validation_mode)
+            config.kernel_names.push_back("pearl_iris_validation_raw");
+        const bool linear_b_control =
+            k32_panel_candidate(options) && pearl_b_layout(options) == PearlBLayout::Linear;
+        config.source_transform_fn = [linear_b_control, validation_mode](const std::string& source, int) {
+            std::string transformed = source;
+            if (linear_b_control) {
+                const std::string panel_alias = ">, K32PanelBLayout128>;";
+                const auto alias = transformed.find(panel_alias);
+                if (alias == std::string::npos ||
+                    transformed.find(panel_alias, alias + panel_alias.size()) != std::string::npos)
+                    throw std::runtime_error("Cannot construct linear-B Pearl study control");
+                transformed.replace(alias, panel_alias.size(), ">, LinearBLayout128>;");
+            }
+            return (validation_mode ? "#define PEARL_VALIDATION_OUTPUT 1\n" : "") + transformed;
         };
     }
     config.rtc_headers =
         build_rtc_headers(hip_embedded::COMMON_HEADERS, hip_embedded::IRIS_HEADERS,
                           hip_embedded::PEARL_HEADERS, hip_embedded::PEARL_IRIS_QUALIFIED_HEADERS);
+    if (nvidia) {
+        // GPUAlgorithm requires an RTC entry even for a custom AOT adapter.
+        // This entry is never launched; worker-owned modules perform the work.
+        config.name = "pearl-sm89-cutlass";
+        config.source_path = "pearl_aot_dispatch.cu";
+        config.source = "extern \"C\" __global__ void pearl_aot_dispatch() {}";
+        config.kernel_names = {"pearl_aot_dispatch"};
+        config.rtc_headers.clear();
+    }
     if (rdna4 || portable || cdna) {
         config.name = "pearl-rdna4-r" + std::to_string(options.recipe);
         config.source_path = "src/tnn_hip/crypto/pearl/rdna4/rtc.hip";
@@ -352,15 +455,16 @@ AlgoConfig pearl_gpu_config(ExecutionOptions options) {
     fixed.batch_size = options.batch_size;
     fixed.valid = true;
     config.fixed_launch = fixed;
-    config.pre_tune_fn = [options](const KernelMap &, const oroDeviceProp_t &props, int device,
+    config.pre_tune_fn = [options, nvidia](const KernelMap &, const oroDeviceProp_t &props, int device,
                                    void **output) {
         const int actual = parse_gfx_number(props.gcnArchName);
-        const std::string architecture(architecture_name(props.gcnArchName));
+        const std::string architecture = nvidia ? "sm_89" : std::string(architecture_name(props.gcnArchName));
         const bool matches_backend =
             options.backend == Backend::Rdna3 ? rdna3_target(architecture) :
             options.backend == Backend::Rdna4 ? rdna4_target(architecture) :
-            options.backend == Backend::Cdna ? cdna_target(architecture) : portable_target(actual);
-        if (!tnn_is_amd_device(device) || !matches_backend || architecture != options.architecture)
+            options.backend == Backend::Cdna ? cdna_target(architecture) :
+            nvidia ? (!tnn_is_amd_device(device) && props.major == 8 && props.minor == 9) : portable_target(actual);
+        if ((!nvidia && !tnn_is_amd_device(device)) || !matches_backend || architecture != options.architecture)
             throw std::runtime_error("Pearl backend/device mismatch; refusing launch");
         if (options.backend == Backend::PortableSimt &&
             (options.recipe & 2) && !portable_dot_target(actual))
@@ -376,8 +480,9 @@ AlgoConfig pearl_gpu_config(ExecutionOptions options) {
         size_t free_bytes = 0, total_bytes = 0;
         checked(oroMemGetInfo(&free_bytes, &total_bytes), "Pearl allocation budget");
         const uint64_t reserve = std::max<uint64_t>(512ull << 20, total_bytes / 10);
+        const uint64_t transcript_bytes = nvidia ? uint64_t(options.shape.m) * options.shape.n / 2 : 0;
         if (free_bytes <= reserve || native::allocation_budget(options.shape,
-                options.batch_size, options.winner_capacity) > free_bytes - reserve)
+                options.batch_size, options.winner_capacity) + transcript_bytes > free_bytes - reserve)
             throw std::runtime_error("Pearl shape exceeds the available device-memory budget");
         auto state = std::make_unique<State>(options);
         {
@@ -406,10 +511,16 @@ AlgoConfig pearl_gpu_config(ExecutionOptions options) {
         state->target.allocate(32);
         state->winners.allocate(size_t(options.batch_size) * capacity * sizeof(DeviceWinner));
         state->result.allocate(options.batch_size * sizeof(DeviceState));
+        if (nvidia) {
+            state->nvidia = std::make_unique<NvidiaPipeline>();
+            state->nvidia->initialize(shape);
+        }
         {
             for (auto &channel : state->preparation) {
                 channel = std::make_unique<Preparation>();
-                channel->initialize(shape, device);
+                channel->initialize(shape, device,
+                    pearl_b_layout(options) == PearlBLayout::K32Panel,
+                    state->nvidia ? state->nvidia->prepare_module : nullptr);
             }
         }
         *output = state.release();
@@ -431,7 +542,7 @@ AlgoConfig pearl_gpu_config(ExecutionOptions options) {
     };
     config.prepare_batch_fn = prepare;
     config.execute_fn = execute;
-    if (options.mode == ExecutionMode::Validation) {
+    if (options.mode == ExecutionMode::Validation && !nvidia) {
         config.execute_fn = [](const KernelMap& kernels, const KernelLaunchContext& context) {
             check_rdna4_suite(kernels, context);
             return execute(kernels, context);
@@ -451,7 +562,7 @@ AlgoConfig pearl_gpu_config(ExecutionOptions options) {
             checked(oroEventSynchronize(state.readback_done), "Complete Pearl readback");
         };
     }
-    if (options.mode == ExecutionMode::Mining)
+    if (options.mode == ExecutionMode::Mining && !nvidia)
         pearl_configure_tuning(config, options);
     return config;
 }
@@ -471,8 +582,18 @@ int pearl_selected_device() {
 ExecutionOptions pearl_device_options(int device) {
     oroDeviceProp_t props{};
     checked(oroGetDeviceProperties(&props, tnn_get_device(device)), "Pearl device selection");
-    if (!tnn_is_amd_device(device))
-        throw std::runtime_error("Pearl requires an AMD GPU");
+    if (!tnn_is_amd_device(device)) {
+#ifdef TNN_PEARL_CUDA_AOT
+        if (props.major != 8 || props.minor != 9)
+            throw std::runtime_error("Pearl CUDA is qualified only for SM89");
+        ExecutionOptions options;
+        options.backend = Backend::NvidiaSm89;
+        options.architecture = "sm_89";
+        return options;
+#else
+        throw std::runtime_error("This build does not contain Pearl CUDA AOT modules");
+#endif
+    }
     ExecutionOptions options;
     options.architecture = architecture_name(props.gcnArchName);
     const int gfx = parse_gfx_number(props.gcnArchName);

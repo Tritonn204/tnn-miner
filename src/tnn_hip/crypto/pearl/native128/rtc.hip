@@ -19,6 +19,8 @@ struct NativeWinner {
 namespace tnn::pearl::gpu::native128 {
 using namespace tnn::hip::iris::gemm::native128;
 using I8 = int __attribute__((ext_vector_type(8)));
+using PearlGfx1100Inputs128 = Gfx1100BufferInputs128<
+    ::iris::hip::BoundedBufferLoad128<::iris::hip::Gfx1100ByteBuffer>, K32PanelBLayout128>;
 #include "slots.hpp"
 
 template <unsigned Stages, class Traversal> struct InfrastructureRecipe : Native128 {
@@ -125,7 +127,7 @@ extern "C" __global__ __launch_bounds__(128) void pearl_iris_fused(
     unsigned ldb, unsigned ldd, const uint32_t *key, const uint32_t *target, NativeWinner *winners,
     uint32_t *state, unsigned capacity, uint32_t *diagnostic) {
     prefetched_body<InfrastructureRecipe<2, ::iris::hip::LinearK>,
-                    tnn::hip::iris::gemm::native128::Gfx1100BufferInputs128<>, false>(
+                    PearlGfx1100Inputs128, false>(
         a, b, d, m, n, k, lda, ldb, ldd, key, target, winners, state, capacity, diagnostic);
 }
 extern "C" __global__ __launch_bounds__(128) void pearl_iris_diagnostic(
@@ -133,7 +135,7 @@ extern "C" __global__ __launch_bounds__(128) void pearl_iris_diagnostic(
     unsigned ldb, unsigned ldd, const uint32_t *key, const uint32_t *target, NativeWinner *winners,
     uint32_t *state, unsigned capacity, uint32_t *diagnostic) {
     prefetched_body<InfrastructureRecipe<2, ::iris::hip::LinearK>,
-                    tnn::hip::iris::gemm::native128::Gfx1100BufferInputs128<>, true>(
+                    PearlGfx1100Inputs128, true>(
         a, b, d, m, n, k, lda, ldb, ldd, key, target, winners, state, capacity, diagnostic);
 }
 } // namespace tnn::pearl::gpu::native128
@@ -144,7 +146,7 @@ extern "C" __global__ __launch_bounds__(128) void pearl_iris_raw(const int8_t *a
                                                                  unsigned k, unsigned lda,
                                                                  unsigned ldb, unsigned ldd) {
     raw_body<InfrastructureRecipe<2, ::iris::hip::LinearK>,
-             tnn::hip::iris::gemm::native128::Gfx1100BufferInputs128<>, true>(a, b, d, m, n, k,
+             PearlGfx1100Inputs128, true>(a, b, d, m, n, k,
                                                                                  lda, ldb, ldd);
 }
 #ifdef PEARL_VALIDATION_OUTPUT
@@ -152,7 +154,7 @@ extern "C" __global__ __launch_bounds__(128) void pearl_iris_validation_raw(
     const int8_t* a, const int8_t* b, int32_t* d, unsigned m, unsigned n,
     unsigned k, unsigned lda, unsigned ldb, unsigned ldd) {
     raw_body<InfrastructureRecipe<2, ::iris::hip::LinearK>,
-             tnn::hip::iris::gemm::native128::Gfx1100BufferInputs128<>, true, true>(
+             PearlGfx1100Inputs128, true, true>(
         a, b, d, m, n, k, lda, ldb, ldd);
 }
 #endif

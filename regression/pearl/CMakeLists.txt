@@ -29,6 +29,11 @@ add_executable(iris_rdna4_schedule ../iris/test_rdna4_schedule.cpp)
 target_compile_features(iris_rdna4_schedule PRIVATE cxx_std_20)
 add_test(NAME iris_rdna4_schedule COMMAND iris_rdna4_schedule)
 
+add_executable(iris_nvidia_contract ../iris/test_nvidia_contract.cpp)
+target_compile_features(iris_nvidia_contract PRIVATE cxx_std_20)
+target_include_directories(iris_nvidia_contract PRIVATE ../../src)
+add_test(NAME iris_nvidia_contract COMMAND iris_nvidia_contract)
+
 set(PEARL_BLAKE3_LIBRARY "" CACHE FILEPATH "Built TNN BLAKE3 library for CPU preparation tests")
 if(PEARL_BLAKE3_LIBRARY)
     foreach(test prepare tuning)

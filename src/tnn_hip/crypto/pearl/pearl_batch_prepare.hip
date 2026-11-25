@@ -162,3 +162,20 @@ extern "C" __global__ void pearl_batch_materialize(const int8_t *base, const uin
         operand[(col * rows + row_base + local_row) / 4] = packed;
     }
 }
+
+// B-only gfx1100 policy: logical B[K,N] is stored as
+// [N tile][K32 panel][N within tile][K within panel].
+extern "C" __global__ void pearl_prepare_materialize_b_k32(
+    const int8_t *base, const int8_t *dense, const uint32_t *pairs, int8_t *operand,
+    uint32_t rows, uint32_t k) {
+    const uint32_t index = blockIdx.x * blockDim.x + threadIdx.x;
+    if (index >= rows * k) return;
+    const uint32_t row = index / k;
+    const uint32_t col = index % k;
+    const uint32_t first = pairs[col * 2], second = pairs[col * 2 + 1];
+    const int value = int(base[index]) + int(dense[row * 128 + first]) -
+                      int(dense[row * 128 + second]);
+    const size_t tile = (size_t(row / 128) * (k / 32) + col / 32) * 4096;
+    const size_t offset = tile + (row % 128) * 32 + col % 32;
+    operand[offset] = int8_t(value);
+}

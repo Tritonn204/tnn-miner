@@ -15,6 +15,16 @@ void check_rdna4_operands(const KernelMap& kernels, const KernelLaunchContext& c
     native::Digest host_key{};
     checked(oro_safe_memcpy(original_a.data(), a, original_a.size(), oroMemcpyDeviceToHost), "Read oracle A");
     checked(oro_safe_memcpy(original_b.data(), b, original_b.size(), oroMemcpyDeviceToHost), "Read oracle B");
+    if (state.panel_b) {
+        std::vector<int8_t> logical(original_b.size());
+        for (unsigned row = 0; row < state.shape.n; ++row)
+            for (unsigned col = 0; col < state.shape.k; ++col) {
+                const size_t offset = (size_t(row / 128) * (state.shape.k / 32) + col / 32) * 4096 +
+                                      (row % 128) * 32 + col % 32;
+                logical[size_t(row) * state.shape.k + col] = original_b[offset];
+            }
+        original_b.swap(logical);
+    }
     checked(oro_safe_memcpy(host_key.data(), key, 32, oroMemcpyDeviceToHost), "Read oracle key");
     if (test_depth) {
         validation::require(test_depth <= k && test_depth % 128 == 0, "Invalid test-only depth");
@@ -45,7 +55,20 @@ void check_rdna4_operands(const KernelMap& kernels, const KernelLaunchContext& c
     }
     if (pattern || test_depth) {
         checked(oro_safe_memcpy(a, host_a.data(), host_a.size(), oroMemcpyHostToDevice), "Write oracle A");
-        checked(oro_safe_memcpy(b, host_b.data(), host_b.size(), oroMemcpyHostToDevice), "Write oracle B");
+        if (state.panel_b) {
+            // Prefix-depth oracle buffers use their active K, not the full
+            // production K. Pack only that compact panel span.
+            std::vector<int8_t> packed(host_b.size());
+            for (unsigned row = 0; row < n; ++row)
+                for (unsigned col = 0; col < k; ++col) {
+                    const size_t offset = (size_t(row / 128) * (k / 32) + col / 32) * 4096 +
+                                          (row % 128) * 32 + col % 32;
+                    packed[offset] = host_b[size_t(row) * k + col];
+                }
+            checked(oro_safe_memcpy(b, packed.data(), packed.size(), oroMemcpyHostToDevice), "Write oracle B");
+        } else {
+            checked(oro_safe_memcpy(b, host_b.data(), host_b.size(), oroMemcpyHostToDevice), "Write oracle B");
+        }
     }
 
     const unsigned positions = m * n / 128;
@@ -205,11 +228,32 @@ void check_rdna4_operands(const KernelMap& kernels, const KernelLaunchContext& c
     std::vector<int8_t> after_a(host_a.size()), after_b(host_b.size());
     checked(oro_safe_memcpy(after_a.data(), a, after_a.size(), oroMemcpyDeviceToHost), "Recheck A");
     checked(oro_safe_memcpy(after_b.data(), b, after_b.size(), oroMemcpyDeviceToHost), "Recheck B");
+    if (state.panel_b) {
+        std::vector<int8_t> logical(after_b.size());
+        for (unsigned row = 0; row < n; ++row)
+            for (unsigned col = 0; col < k; ++col) {
+                const size_t offset = (size_t(row / 128) * (k / 32) + col / 32) * 4096 +
+                                      (row % 128) * 32 + col % 32;
+                logical[size_t(row) * k + col] = after_b[offset];
+            }
+        after_b.swap(logical);
+    }
     if (host_a != after_a || host_b != after_b)
         throw std::runtime_error("RDNA4 changed an input operand");
     if (pattern || test_depth) {
         checked(oro_safe_memcpy(a, original_a.data(), original_a.size(), oroMemcpyHostToDevice), "Restore A");
-        checked(oro_safe_memcpy(b, original_b.data(), original_b.size(), oroMemcpyHostToDevice), "Restore B");
+        if (state.panel_b) {
+            std::vector<int8_t> packed(original_b.size());
+            for (unsigned row = 0; row < state.shape.n; ++row)
+                for (unsigned col = 0; col < state.shape.k; ++col) {
+                    const size_t offset = (size_t(row / 128) * (state.shape.k / 32) + col / 32) * 4096 +
+                                          (row % 128) * 32 + col % 32;
+                    packed[offset] = original_b[size_t(row) * state.shape.k + col];
+                }
+            checked(oro_safe_memcpy(b, packed.data(), packed.size(), oroMemcpyHostToDevice), "Restore B");
+        } else {
+            checked(oro_safe_memcpy(b, original_b.data(), original_b.size(), oroMemcpyHostToDevice), "Restore B");
+        }
     }
 }
 

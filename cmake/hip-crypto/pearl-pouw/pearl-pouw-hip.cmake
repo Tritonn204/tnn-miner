@@ -1,5 +1,6 @@
 if (WITH_PEARL)
   add_definitions(/DTNN_PEARL)
+  include("${CMAKE_CURRENT_LIST_DIR}/cuda-aot.cmake")
 
   embed_hip_sources(
       OUTPUT_FILE "${PROJECT_BINARY_DIR}/generated/pearl_prepare_source.hpp"

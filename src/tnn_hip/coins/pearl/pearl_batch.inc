@@ -119,6 +119,11 @@ bool execute(const KernelMap &kernels, const KernelLaunchContext &context) {
         auto key = state.seeds.data() + slot * 32;
         auto winners = state.winners.data() + size_t(slot) * capacity * sizeof(DeviceWinner);
         auto result = state.result.data() + slot * sizeof(DeviceState);
+        if (state.nvidia) {
+            state.nvidia->execute(state.shape, a, b, key, target, winners, result, capacity, context.stream);
+            ++state.launches;
+            continue;
+        }
         void *args[] = {&a, &b,   &d,      &m,       &n,      &k,        &m,         &k,
                         &m, &key, &target, &winners, &result, &capacity, &diagnostic};
         checked(oroModuleLaunchKernel(kernels.at("pearl_iris_fused"), (m / 128) * (n / state.tile_n), 1, 1,
@@ -200,7 +205,17 @@ void collect(const KernelLaunchContext &context, BatchResult &batch) {
             const auto &reference = *evidence->attempt;
             const auto operand =
                 copy(state.a.data() + size_t(slot) * shape.m * shape.k, size_t(shape.m) * shape.k);
-            if (std::memcmp(operand.data(), reference.a.data(), operand.size()) ||
+            bool operand_matches = true;
+            if (state.nvidia) {
+                for (unsigned row = 0; row < shape.m && operand_matches; ++row)
+                    for (unsigned col = 0; col < shape.k; ++col)
+                        if (operand[tnn::hip::iris::gemm::nvidia::Interleaved32::offset(row, col, shape.m)] !=
+                            uint8_t(reference.a[size_t(col) * shape.m + row])) {
+                            operand_matches = false;
+                            break;
+                        }
+            } else operand_matches = std::memcmp(operand.data(), reference.a.data(), operand.size()) == 0;
+            if (!operand_matches ||
                 copy(state.seeds.data() + slot * 32, 32) !=
                     std::vector<uint8_t>(reference.a_seed.begin(), reference.a_seed.end()))
                 throw std::runtime_error("Pearl batch operand/seed mismatch");
@@ -249,6 +264,7 @@ void collect(const KernelLaunchContext &context, BatchResult &batch) {
     }
 
     if (state.validation) {
+        if (state.nvidia) state.nvidia->transcripts.check_guards();
         for (const auto *buffer : {&state.a, &state.patches, &state.paths, &state.seeds,
                                    &state.pairs, &state.target, &state.winners, &state.result})
             buffer->check_guards();
