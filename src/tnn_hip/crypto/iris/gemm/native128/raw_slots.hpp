@@ -28,7 +28,7 @@ template <class Loads> __device__ __forceinline__ void slot_raw(
         "ds_load_u8 v154, v218 offset:2112\n\t"
         "ds_load_u8 v245, v218 offset:2240\n\t"
         "s_add_u32 %[oa], %[oa], %[stride]\n\t"
-        "s_add_u32 %[ob], %[ob], 32\n\t"
+        "s_add_u32 %[ob], %[ob], %[stride_b]\n\t"
         IRIS_NATIVE128_FETCH_NEXT
         "ds_load_u8_d16_hi v154, v218 offset:2368\n\t"
         "ds_load_u8_d16_hi v245, v218 offset:2496\n\t"
@@ -63,7 +63,7 @@ template <class Loads> __device__ __forceinline__ void slot_raw(
         "ds_load_u8 v154, v218 offset:18496\n\t"
         "ds_load_u8 v245, v218 offset:18624\n\t"
         "s_add_u32 %[oa], %[oa], %[stride]\n\t"
-        "s_add_u32 %[ob], %[ob], 32\n\t"
+        "s_add_u32 %[ob], %[ob], %[stride_b]\n\t"
         IRIS_NATIVE128_FETCH_NEXT
         "ds_load_u8_d16_hi v154, v218 offset:18752\n\t"
         "ds_load_u8_d16_hi v245, v218 offset:18880\n\t"
@@ -148,7 +148,7 @@ template <class Loads> __device__ __forceinline__ void slot_raw(
           [ra] "s"(loads.resource_a),
           [rb] "s"(loads.resource_b),
           [tiles] "s"(tiles),
-          [stride] "s"(stride)
+          [stride] "s"(stride), [stride_b] "s"(loads.stride_b)
         : "v130", "v131", "v132", "v133", "v134", "v135", "v136", "v137",
           "v138", "v139", "v140", "v141", "v142", "v143", "v144", "v145",
           "v221", "v222", "v223", "v224", "v225", "v226", "v227", "v228",
