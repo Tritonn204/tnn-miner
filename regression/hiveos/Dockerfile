@@ -1,7 +1,16 @@
 FROM ubuntu:24.04
-RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-    python3 bash jq bc curl ca-certificates cmake g++ libboost-json-dev \
-    && rm -rf /var/lib/apt/lists/*
+RUN apt-get update && \
+    DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+        python3 \
+        bash \
+        jq \
+        bc \
+        curl \
+        ca-certificates \
+        cmake \
+        build-essential \
+        libboost-json-dev && \
+    rm -rf /var/lib/apt/lists/*
 COPY include/ /source/include/
 COPY src/broadcast/ /source/src/broadcast/
 COPY src/tnn_hip/common/gpu_device_filter.hpp /source/src/tnn_hip/common/gpu_device_filter.hpp
