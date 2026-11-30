@@ -1,7 +1,11 @@
 #include <cstdio>
 #include <cstring>
 #include <cstdint>
+#include <fstream>
+#include <limits>
+#include <stdexcept>
 #include <string>
+#include <boost/json.hpp>
 
 #include <ethash/progpow.hpp>
 #include "test_kawpow_hip.h"
@@ -130,6 +134,88 @@ static std::string hash256_to_hex(const ethash::hash256& h)
         s.push_back(hex_chars[h.bytes[i] & 0xf]);
     }
     return s;
+}
+
+static std::string json_hex_field(const boost::json::object& object, const char* name)
+{
+    const auto* value = object.if_contains(name);
+    if (!value || !value->is_string())
+        throw std::runtime_error(std::string("capture is missing string field '") + name + "'");
+
+    std::string hex = value->as_string().c_str();
+    if (hex.rfind("0x", 0) == 0 || hex.rfind("0X", 0) == 0)
+        hex.erase(0, 2);
+    if (hex.empty() || (hex.size() & 1) != 0)
+        throw std::runtime_error(std::string("capture field '") + name + "' is not even-length hex");
+    for (char& c : hex)
+    {
+        if (c >= 'A' && c <= 'F')
+            c = static_cast<char>(c - 'A' + 'a');
+        if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')))
+            throw std::runtime_error(std::string("capture field '") + name + "' contains non-hex data");
+    }
+    return hex;
+}
+
+int kawpow_cpu_check_share(const char* capture_path)
+{
+    try
+    {
+        std::ifstream input(capture_path);
+        if (!input)
+            throw std::runtime_error(std::string("could not open capture: ") + capture_path);
+
+        const auto capture = boost::json::parse(input).as_object();
+        const auto* height_value = capture.if_contains("block_height");
+        if (!height_value || !height_value->is_int64())
+            throw std::runtime_error("capture is missing integer field 'block_height'");
+        const int64_t block_height = height_value->as_int64();
+        if (block_height < 0 || block_height > std::numeric_limits<int>::max())
+            throw std::runtime_error("block_height is outside the supported range");
+
+        const std::string header_hex = json_hex_field(capture, "header_hash");
+        const auto* expected_header_value = capture.if_contains("job_header_hash");
+        const bool header_matches =
+            !expected_header_value || json_hex_field(capture, "job_header_hash") == header_hex;
+        const std::string nonce_hex = json_hex_field(capture, "nonce");
+        const std::string submitted_mix = json_hex_field(capture, "mix_hash");
+        const std::string target_hex = json_hex_field(capture, "target");
+        if (header_hex.size() != 64 || submitted_mix.size() != 64 || target_hex.size() != 64)
+            throw std::runtime_error("header_hash, mix_hash, and target must each be 32 bytes");
+        if (nonce_hex.size() != 16)
+            throw std::runtime_error("nonce must be exactly 8 bytes");
+
+        const int epoch = ethash::get_epoch_number(static_cast<int>(block_height));
+        auto ctx = ethash::create_epoch_context(epoch);
+        if (!ctx)
+            throw std::runtime_error("could not create CPU epoch context");
+
+        const ethash::hash256 header = hex_to_hash256(header_hex.c_str());
+        const uint64_t nonce = hex_to_u64(nonce_hex.c_str());
+        const ethash::result result = progpow::hash(*ctx, static_cast<int>(block_height), header, nonce);
+        const std::string cpu_mix = hash256_to_hex(result.mix_hash);
+        const std::string cpu_final = hash256_to_hex(result.final_hash);
+
+        const bool mix_matches = cpu_mix == submitted_mix;
+        const bool meets_target = cpu_final <= target_hex;
+        printf("[KawPow CPU share check] height=%lld epoch=%d period=%lld nonce=0x%s\n",
+               static_cast<long long>(block_height), epoch,
+               static_cast<long long>(block_height / 3), nonce_hex.c_str());
+        printf("  submitted mix: %s\n  CPU mix:       %s\n",
+               submitted_mix.c_str(), cpu_mix.c_str());
+        printf("  CPU final:     %s\n  pool target:   %s\n",
+               cpu_final.c_str(), target_hex.c_str());
+        printf("  job header:     %s\n  mix comparison: %s\n  target check:   %s\n",
+               header_matches ? "PASS" : "FAIL",
+               mix_matches ? "PASS" : "FAIL",
+               meets_target ? "PASS" : "FAIL");
+        return (header_matches && mix_matches && meets_target) ? 0 : 1;
+    }
+    catch (const std::exception& e)
+    {
+        fprintf(stderr, "[KawPow CPU share check] ERROR: %s\n", e.what());
+        return 2;
+    }
 }
 
 // ============================================================
