@@ -97,7 +97,7 @@ build-linux-amd64:
     reports:
       dotenv: linux-amd64-job.env
   services:
-    - name: docker:24.0.5-dind
+    - name: docker:28-dind
       command:
         - --tls=false
 
@@ -127,7 +127,7 @@ build-linux-amd64:
 #     reports:
 #       dotenv: linux-hip-amd-job.env
 #   services:
-#     - name: docker:24.0.5-dind
+#     - name: docker:28-dind
 #      command:
 #        - --tls=false
 # build-linux-amd64-hip-nvidia:
@@ -155,7 +155,7 @@ build-linux-amd64:
 #     reports:
 #       dotenv: linux-hip-nvidia-job.env
 #   services:
-#     - name: docker:24.0.5-dind
+#     - name: docker:28-dind
       # command:
       #   - --tls=false
 
@@ -341,7 +341,7 @@ build-linux-aarch64:
     reports:
       dotenv: linux-arm64-job.env
   services:
-    - name: docker:24.0.5-dind
+    - name: docker:28-dind
       command:
         - --tls=false
 
@@ -441,7 +441,7 @@ test-hiveos-integration:
     - job: build-hiveos-mmpos
       artifacts: true
   services:
-    - name: docker:24.0.5-dind
+    - name: docker:28-dind
       command:
         - --tls=false
   before_script:
