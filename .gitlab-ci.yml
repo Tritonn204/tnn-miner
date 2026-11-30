@@ -6,7 +6,8 @@ stages:
 
 variables:
   RUNNER_SCRIPT_TIMEOUT: 40m
-  DOCKER_TLS_CERTDIR: "/certs"
+  DOCKER_TLS_CERTDIR: ""
+  DOCKER_HOST: tcp://docker:2375
   # No macOS runner currently available. Mac builds are opt-in, even on tags.
   TNN_BUILD_MAC: "false"
   TNN_BUILD_WIN: true
@@ -97,6 +98,8 @@ build-linux-amd64:
       dotenv: linux-amd64-job.env
   services:
     - name: docker:24.0.5-dind
+      command:
+        - --tls=false
 
 # ---- Legacy HIP-specific builds (replaced by Orochi unified GPU) ----
 # build-linux-amd64-hip-amd:
@@ -125,7 +128,8 @@ build-linux-amd64:
 #       dotenv: linux-hip-amd-job.env
 #   services:
 #     - name: docker:24.0.5-dind
-#
+#      command:
+#        - --tls=false
 # build-linux-amd64-hip-nvidia:
 #   rules:
 #     - if: $CI_COMMIT_TAG || $CI_COMMIT_BRANCH == "main" || $CI_COMMIT_BRANCH == "dev"
@@ -152,6 +156,8 @@ build-linux-amd64:
 #       dotenv: linux-hip-nvidia-job.env
 #   services:
 #     - name: docker:24.0.5-dind
+      # command:
+      #   - --tls=false
 
 build-hiveos-mmpos:
   needs:
@@ -336,6 +342,8 @@ build-linux-aarch64:
       dotenv: linux-arm64-job.env
   services:
     - name: docker:24.0.5-dind
+      command:
+        - --tls=false
 
 build-macos-aarch64:
   extends:
@@ -434,6 +442,8 @@ test-hiveos-integration:
       artifacts: true
   services:
     - name: docker:24.0.5-dind
+      command:
+        - --tls=false
   before_script:
     - until docker info; do sleep 1; done
     - apk add --no-cache bash coreutils
