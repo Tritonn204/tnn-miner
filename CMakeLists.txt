@@ -377,7 +377,10 @@ include (CheckIncludeFile)
 include (cmake/cpu.cmake)
 include (cmake/os.cmake)
 
-cmake_print_variables($ENV{GITLAB_CI})
+# Cmake 4.X cmake_print_variables expects variable names, not values
+set(GITLAB_CI_ENV "$ENV{GITLAB_CI}")
+cmake_print_variables(GITLAB_CI_ENV)
+
 cmake_print_variables(INTERNAL_TNN_VERSION)
 cmake_print_variables(CMAKE_SYSTEM_PROCESSOR)
 
