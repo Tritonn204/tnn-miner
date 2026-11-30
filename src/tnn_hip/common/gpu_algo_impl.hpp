@@ -1077,7 +1077,13 @@ private:
                 }
                 return true;
             }
-            // Fall through to autotune if occupancy_tune_fn returns false
+            // An algorithm-specific occupancy tuner owns both validation and
+            // launch geometry. A generic sweep is not a safe substitute when
+            // that callback rejects every candidate (KawPow is the current
+            // user of this hook).
+            TNN_LOG_ERROR("[ERROR] GPU %d: algorithm-specific occupancy tune failed for %s\n",
+                          device_id_, config_.name.c_str());
+            return false;
         }
 
         if (config_.enable_autotune && !g_tuning_overrides.disable_autotune) {
@@ -1210,6 +1216,7 @@ private:
             std::string line;
             TuningResult cached;
             int cached_compute_units = 0;
+            int cached_tune_version = 0;
             
             while (std::getline(f, line)) {
                 if (line.empty() || line[0] == '#') continue;
@@ -1226,10 +1233,18 @@ private:
                 else if (key == "hashrate") cached.hashrate = std::stod(val);
                 else if (key == "batch_time_ms") cached.batch_time_ms = std::stod(val);
                 else if (key == "compute_units") cached_compute_units = std::stoi(val);
+                else if (key == "tune_cache_version") cached_tune_version = std::stoi(val);
                 else if (key == "strategy") cached.strategy = (uint8_t)std::stoi(val);
                 else if (key.size() > 5 && key.substr(0, 5) == "tune.") {
                     cached.tune_keys[key.substr(5)] = std::stoll(val);
                 }
+            }
+
+            if (cached_tune_version != config_.tune_cache_version) {
+                TuneOutputBuffer out(device_id_);
+                out.printf("[AUTOTUNE] GPU %d: Cache version mismatch (%d vs %d), re-tuning\n",
+                           device_id_, cached_tune_version, config_.tune_cache_version);
+                return false;
             }
             
             // Validate
@@ -1237,6 +1252,11 @@ private:
                 TuneOutputBuffer out(device_id_);
                 out.printf("[AUTOTUNE] GPU %d: Cache CU mismatch (%d vs %d), re-tuning\n", 
                            device_id_, cached_compute_units, compute_units_);
+                return false;
+            }
+
+            if (config_.tune_cache_validate_fn &&
+                !config_.tune_cache_validate_fn(cached, device_props_, device_id_)) {
                 return false;
             }
             
@@ -1299,6 +1319,7 @@ private:
         f << "# Device: " << device_props_.name << "\n";
         f << "# Generated: " << time_buf << "\n";
         f << "compute_units=" << compute_units_ << "\n";
+        f << "tune_cache_version=" << config_.tune_cache_version << "\n";
         f << "strategy=" << (int)tuning_result_.strategy << "\n";
         f << "block_size=" << tuning_result_.block_size << "\n";
         f << "num_blocks=" << tuning_result_.num_blocks << "\n";

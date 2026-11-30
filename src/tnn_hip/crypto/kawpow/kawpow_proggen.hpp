@@ -19,6 +19,7 @@
 #include <array>
 #include <algorithm>
 #include <vector>
+#include <stdexcept>
 
 #include <ethash/kawpow_coins.h>
 
@@ -838,6 +839,24 @@ inline std::string inject_program(const std::string& kernel_source, int block_nu
         );
     }
 
+    return result;
+}
+
+// Inject the fused hash width used by both the emitted source and RTC build.
+inline std::string inject_fused_schedule(
+    const std::string& kernel_source, uint32_t width) {
+    if (width != 1u && width != 2u && width != 4u)
+        throw std::invalid_argument("KawPow fused width must be 1, 2, or 4");
+
+    std::string result = kernel_source;
+    const std::string marker = "/* KAWPOW_FUSED_SCHEDULE */";
+    const std::string schedule =
+        "#define KAWPOW_FUSED_BLOCK_SIZE 256u\n"
+        "#define KAWPOW_FUSED_GROUP_WIDTH " + std::to_string(width) + "u\n";
+    const auto pos = result.find(marker);
+    if (pos == std::string::npos)
+        throw std::runtime_error("KawPow fused schedule marker is missing");
+    result.replace(pos, marker.size(), schedule);
     return result;
 }
 

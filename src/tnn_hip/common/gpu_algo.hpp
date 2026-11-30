@@ -348,6 +348,9 @@ using TuneKeyProbeFn = std::function<bool(
 struct AlgoConfig {
     RateUnit rate_unit = RateUnit::Hashes;
     std::string name;
+    // Bump when an algorithm changes its tuning candidates or selection rules.
+    // The cache stays in place but tunes from older versions are ignored.
+    int tune_cache_version = 0;
     std::string source_path;
     std::string_view source;
     
@@ -476,6 +479,12 @@ struct AlgoConfig {
                                                double memory_reserve_mb,
                                                double memory_usage_factor)>;
     OccupancyTuneFn occupancy_tune_fn = nullptr;
+
+    // Optional algorithm-specific check for cache metadata (e.g. the KawPow
+    // epoch a launch configuration was measured against).
+    using TuneCacheValidateFn = std::function<bool(const TuningResult&,
+                                                   const oroDeviceProp_t&, int)>;
+    TuneCacheValidateFn tune_cache_validate_fn = nullptr;
 
     // Post-tune — called after autotune completes with the winning result.
     // Use for variance measurement, diagnostics, etc.

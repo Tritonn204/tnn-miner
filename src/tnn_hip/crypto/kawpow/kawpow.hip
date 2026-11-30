@@ -22,6 +22,14 @@
 
 #define KAWPOW_MAIN_LOOPS     64
 
+#if defined(TNN_KAWPOW_STUDY_UNROLL)
+#define KAWPOW_LOOP_UNROLL TNN_KAWPOW_STUDY_UNROLL
+#else
+#define KAWPOW_LOOP_UNROLL 1
+#endif
+
+/* KAWPOW_FUSED_SCHEDULE */
+
 #define FNV_PRIME             0x01000193u
 #define FNV_OFFSET_BASIS      0x811c9dc5u
 
@@ -452,7 +460,7 @@ __device__ __forceinline__ void progpow_main_loop(
     dag128_u64 _dg0, _dg1;
     PROGPOW_ISSUE_DAG(mix, _dg0, 0u);
 
-    #pragma unroll 1
+    #pragma unroll KAWPOW_LOOP_UNROLL
     for (uint32_t loop = 0; loop < KAWPOW_MAIN_LOOPS - 2; loop += 2) {
         PROGPOW_BODY_PIPE(mix, _dg0, _dg1, loop + 1);
         PROGPOW_BODY_PIPE(mix, _dg1, _dg0, loop + 2);
@@ -476,7 +484,7 @@ __device__ __forceinline__ void progpow_main_loop_2way(
     PROGPOW_ISSUE_DAG(m0, _da0, 0u);
     PROGPOW_ISSUE_DAG(m1, _db0, 0u);
 
-    #pragma unroll 1
+    #pragma unroll KAWPOW_LOOP_UNROLL
     for (uint32_t loop = 0; loop < KAWPOW_MAIN_LOOPS - 2; loop += 2) {
         uint32_t _c0, _c1, _m, _m1;
         uint32_t ia0, ia1;
@@ -506,6 +514,157 @@ __device__ __forceinline__ void progpow_main_loop_2way(
     PROGPOW_BODY(m0, _da1);
     PROGPOW_BODY(m1, _db1);
 }
+
+#if defined(TNN_KAWPOW_STUDY_EXT) || defined(TNN_KAWPOW_FUSED_2WAY)
+__device__ __forceinline__ uint32_t kawpow_broadcast_lane16(uint32_t val, int src_lane);
+__device__ __forceinline__ void progpow_reduce_distributed(
+    const uint32_t* mix, uint32_t* digest, uint32_t lane_id);
+__device__ __forceinline__ void progpow_reduce_distributed_2way(
+    const uint32_t* mix0, const uint32_t* mix1,
+    uint32_t* digest0, uint32_t* digest1, uint32_t lane_id);
+#endif
+
+#ifdef TNN_KAWPOW_STUDY_EXT
+__device__ __forceinline__ void store_nt_u32(uint32_t* ptr, uint32_t val);
+__device__ __forceinline__ void store_digest_coop_16x8_u32(
+    uint32_t* __restrict__ dst0, const uint32_t digest0[8],
+    uint32_t* __restrict__ dst1, const uint32_t digest1[8], bool have_h1);
+
+// Direct source-order reference loop: issue a DAG load, then execute one
+// complete generated round for each of 64 iterations.
+__device__ __forceinline__ void progpow_main_loop_study_direct(
+    uint32_t* mix, const uint32_t* __restrict__ l1_cache,
+    const uint32_t* __restrict__ d_dag, uint32_t lane_id)
+{
+    dag128_u64 dg;
+    #pragma unroll KAWPOW_LOOP_UNROLL
+    for (uint32_t loop = 0; loop < KAWPOW_MAIN_LOOPS; ++loop) {
+        PROGPOW_ISSUE_DAG(mix, dg, loop);
+        PROGPOW_BODY(mix, dg);
+    }
+}
+
+// Study-only 2-way kernel. Each 16-lane group retains the current two-hash
+// latency-hiding schedule, then iterates over multiple pairs to amortize the
+// 16 KiB cooperative DAG-cache fill. Seed and digest pointers are separate so
+// the seed layout can be varied without changing digest placement.
+extern "C" __global__ __launch_bounds__(256, 2)
+void kawpow_progpow_kernel_study_2way_pairs(
+    const uint32_t* __restrict__ d_dag,
+    uint32_t                     batch_size,
+    const uint32_t* __restrict__ d_l1_cache,
+    const uint32_t* __restrict__ d_seed_zw,
+    uint32_t                     seed_words_per_hash,
+    uint32_t* __restrict__       d_digest,
+    uint32_t                     pairs_per_group)
+{
+    const uint32_t global_id = blockIdx.x * blockDim.x + threadIdx.x;
+    const uint32_t lane_id = global_id & 0xFu;
+    const uint32_t group_id = global_id >> PROGPOW_LANES_LOG2;
+    const uint32_t group_hash_base = group_id * pairs_per_group * 2u;
+
+    extern __shared__ uint32_t lds_raw[];
+    uint32_t* __restrict__ l1_cache = lds_raw;
+    cooperative_l1_fill(l1_cache, d_l1_cache);
+    __syncthreads();
+
+    #pragma unroll 1
+    for (uint32_t pair = 0; pair < pairs_per_group; ++pair) {
+        const uint32_t hash_id_0 = group_hash_base + pair * 2u;
+        const bool valid = hash_id_0 < batch_size;
+        const bool have_h1 = valid && hash_id_0 + 1u < batch_size;
+        if (!valid) continue;
+
+        uint32_t z0 = 0, w0 = 0, z1 = 0, w1 = 0;
+        if (lane_id == 0u) {
+            const uint32_t base = hash_id_0 * seed_words_per_hash;
+            z0 = d_seed_zw[base];
+            w0 = d_seed_zw[base + 1u];
+        }
+        if (have_h1 && lane_id == 1u) {
+            const uint32_t base = (hash_id_0 + 1u) * seed_words_per_hash;
+            z1 = d_seed_zw[base];
+            w1 = d_seed_zw[base + 1u];
+        }
+        z0 = kawpow_broadcast_lane16(z0, 0);
+        w0 = kawpow_broadcast_lane16(w0, 0);
+        z1 = kawpow_broadcast_lane16(z1, 1);
+        w1 = kawpow_broadcast_lane16(w1, 1);
+
+        uint32_t m0[PROGPOW_REGS];
+        uint32_t m1[PROGPOW_REGS];
+        fill_mix_from_zw(z0, w0, lane_id, m0);
+        if (have_h1) fill_mix_from_zw(z1, w1, lane_id, m1);
+
+        if (have_h1)
+            progpow_main_loop_2way(m0, m1, l1_cache, d_dag, lane_id);
+        else
+            progpow_main_loop(m0, l1_cache, d_dag, lane_id);
+
+        uint32_t digest0[8], digest1[8];
+        if (have_h1)
+            progpow_reduce_distributed_2way(m0, m1, digest0, digest1, lane_id);
+        else
+            progpow_reduce_distributed(m0, digest0, lane_id);
+        store_digest_coop_16x8_u32(
+            d_digest + hash_id_0 * 8u, digest0,
+            d_digest + (hash_id_0 + 1u) * 8u, digest1,
+            have_h1);
+    }
+}
+
+// Study-only serial work grouping: each 16-lane group advances through 16
+// hashes serially while retaining one mix at a time. The kernel stays in
+// TNN's split pipeline so this tests grouping/loop structure independently of
+// seed/final fusion.
+extern "C" __global__ __launch_bounds__(256, 2)
+void kawpow_progpow_kernel_study_serial16(
+    const uint32_t* __restrict__ d_dag,
+    uint32_t                     batch_size,
+    const uint32_t* __restrict__ d_l1_cache,
+    const uint32_t* __restrict__ d_seed_zw,
+    uint32_t                     seed_words_per_hash,
+    uint32_t* __restrict__       d_digest)
+{
+    const uint32_t global_id = blockIdx.x * blockDim.x + threadIdx.x;
+    const uint32_t lane_id = global_id & 0xFu;
+    const uint32_t group_id = global_id >> PROGPOW_LANES_LOG2;
+    const uint32_t group_hash_base = group_id * 16u;
+
+    extern __shared__ uint32_t lds_raw[];
+    uint32_t* __restrict__ l1_cache = lds_raw;
+    cooperative_l1_fill(l1_cache, d_l1_cache);
+    __syncthreads();
+
+    #pragma unroll 1
+    for (uint32_t h = 0; h < 16u; ++h) {
+        const uint32_t hash_id = group_hash_base + h;
+        if (hash_id >= batch_size) continue;
+
+        uint32_t z = 0, w = 0;
+        if (lane_id == 0u) {
+            const uint32_t base = hash_id * seed_words_per_hash;
+            z = d_seed_zw[base];
+            w = d_seed_zw[base + 1u];
+        }
+        z = kawpow_broadcast_lane16(z, 0);
+        w = kawpow_broadcast_lane16(w, 0);
+
+        uint32_t mix[PROGPOW_REGS];
+        fill_mix_from_zw(z, w, lane_id, mix);
+#if defined(TNN_KAWPOW_STUDY_DIRECT_BODY)
+        progpow_main_loop_study_direct(mix, l1_cache, d_dag, lane_id);
+#else
+        progpow_main_loop(mix, l1_cache, d_dag, lane_id);
+#endif
+
+        uint32_t digest[8];
+        progpow_reduce_distributed(mix, digest, lane_id);
+        if (lane_id < 8u)
+            store_nt_u32(d_digest + hash_id * 8u + lane_id, digest[lane_id]);
+    }
+}
+#endif // TNN_KAWPOW_STUDY_EXT
 
 // ---------------------------------------------------------------------------
 // 4-way main loop — interleave four hashes for maximum latency hiding
@@ -664,10 +823,10 @@ __device__ __forceinline__ void kawpow_seed_keccak_lane0(
         seed_state_out[i] = state[i];
 }
 
-__device__ __forceinline__ void kawpow_final_keccak_lane0(
+__device__ __forceinline__ void kawpow_final_keccak_from_state(
     uint64_t nonce,
     uint32_t hash_id,
-    const uint32_t* __restrict__ seed_state,
+    uint32_t state[25],
     uint32_t digest0,
     uint32_t digest1,
     uint32_t digest2,
@@ -681,12 +840,6 @@ __device__ __forceinline__ void kawpow_final_keccak_lane0(
     uint32_t* __restrict__ d_solution_flag,
     uint32_t* __restrict__ d_result_hashes)
 {
-    uint32_t state[25];
-
-    #pragma unroll
-    for (int i = 0; i < 8; i++)
-        state[i] = seed_state[i];
-
     state[8]  = digest0;
     state[9]  = digest1;
     state[10] = digest2;
@@ -723,36 +876,24 @@ __device__ __forceinline__ void kawpow_final_keccak_lane0(
         d_result_hashes[base + 15] = state[7];
     }
 
-    const uint64_t h0 = ((uint64_t)state[1] << 32) | state[0];
-    const uint64_t h1 = ((uint64_t)state[3] << 32) | state[2];
-    const uint64_t h2 = ((uint64_t)state[5] << 32) | state[4];
-    const uint64_t h3 = ((uint64_t)state[7] << 32) | state[6];
-
+    const uint8_t* hash8 = reinterpret_cast<const uint8_t*>(state);
+    const uint8_t* target8 = reinterpret_cast<const uint8_t*>(d_target);
     bool below = false;
     bool equal = true;
 
-    if (equal) {
-        uint64_t t = d_target[3];
-        if (h3 < t) { below = true; equal = false; }
-        else if (h3 > t) { below = false; equal = false; }
-    }
-    if (equal) {
-        uint64_t t = d_target[2];
-        if (h2 < t) { below = true; equal = false; }
-        else if (h2 > t) { below = false; equal = false; }
-    }
-    if (equal) {
-        uint64_t t = d_target[1];
-        if (h1 < t) { below = true; equal = false; }
-        else if (h1 > t) { below = false; equal = false; }
-    }
-    if (equal) {
-        uint64_t t = d_target[0];
-        if (h0 < t) { below = true; equal = false; }
-        else if (h0 > t) { below = false; equal = false; }
+    #pragma unroll
+    for (int i = 31; i >= 0; i--)
+    {
+        const uint8_t h = hash8[31 - i];
+        const uint8_t t = target8[i];
+        if (equal)
+        {
+            if (h < t) { below = true; equal = false; }
+            else if (h > t) { below = false; equal = false; }
+        }
     }
 
-    if (below)
+    if (below || equal)
     {
         if (d_solution_flag) *d_solution_flag = 1;
         uint32_t idx = (uint32_t)atomicAdd((unsigned long long*)&d_solutions[0], 1ULL);
@@ -765,6 +906,35 @@ __device__ __forceinline__ void kawpow_final_keccak_lane0(
             d_solutions[1 + idx * 5 + 4] = ((uint64_t)digest7 << 32) | digest6;
         }
     }
+}
+
+__device__ __forceinline__ void kawpow_final_keccak_lane0(
+    uint64_t nonce,
+    uint32_t hash_id,
+    const uint32_t* __restrict__ seed_state,
+    uint32_t digest0,
+    uint32_t digest1,
+    uint32_t digest2,
+    uint32_t digest3,
+    uint32_t digest4,
+    uint32_t digest5,
+    uint32_t digest6,
+    uint32_t digest7,
+    const uint64_t* __restrict__ d_target,
+    uint64_t* __restrict__ d_solutions,
+    uint32_t* __restrict__ d_solution_flag,
+    uint32_t* __restrict__ d_result_hashes)
+{
+    uint32_t state[25];
+    #pragma unroll
+    for (int i = 0; i < 8; ++i)
+        state[i] = seed_state[i];
+
+    kawpow_final_keccak_from_state(
+        nonce, hash_id, state,
+        digest0, digest1, digest2, digest3,
+        digest4, digest5, digest6, digest7,
+        d_target, d_solutions, d_solution_flag, d_result_hashes);
 }
 
 extern "C" __global__ __launch_bounds__(512, 6)
@@ -824,6 +994,361 @@ void kawpow_hash_kernel(
             digest[4], digest[5], digest[6], digest[7],
             d_target, d_solutions, d_solution_flag, d_result_hashes);
 }
+
+// Fused 2-way path. It retains TNN's generated ProgPoW body and 2-way core,
+// while keeping seed state local to the CTA and avoiding global scratch passes.
+#if defined(TNN_KAWPOW_STUDY_EXT) || defined(TNN_KAWPOW_FUSED_2WAY)
+extern "C" __global__ __launch_bounds__(256, 2)
+void kawpow_hash_kernel_fused_2way(
+    const uint32_t* __restrict__ d_header,
+    const uint32_t* __restrict__ d_dag,
+    uint64_t                     nonce_start,
+    uint32_t                     batch_size,
+    const uint64_t* __restrict__ d_target,
+    uint64_t* __restrict__       d_solutions,
+    uint32_t* __restrict__       d_solution_flag,
+    uint32_t                     block_number,
+    uint32_t* __restrict__       d_result_hashes,
+    const uint32_t* __restrict__ d_l1_cache)
+{
+    const uint32_t global_id = blockIdx.x * blockDim.x + threadIdx.x;
+    const uint32_t lane_id = global_id & 0xFu;
+    const uint32_t group_id = global_id >> PROGPOW_LANES_LOG2;
+    const uint32_t hash_id_0 = group_id * 2u;
+    const bool valid = hash_id_0 < batch_size;
+    const bool have_h1 = valid && hash_id_0 + 1u < batch_size;
+
+    extern __shared__ uint32_t lds_raw[];
+    uint32_t* __restrict__ l1_cache = lds_raw;
+    uint32_t* __restrict__ seed_base = lds_raw + PROGPOW_CACHE_WORDS;
+    const uint32_t local_hash0 = (threadIdx.x >> PROGPOW_LANES_LOG2) * 2u;
+    uint32_t* seed_state0 = seed_base + local_hash0 * 8u;
+    uint32_t* seed_state1 = seed_state0 + 8u;
+
+    cooperative_l1_fill(l1_cache, d_l1_cache);
+
+    const uint64_t nonce0 = nonce_start + (uint64_t)hash_id_0;
+    const uint64_t nonce1 = nonce0 + 1u;
+    if (valid && lane_id == 0u)
+        kawpow_seed_keccak_lane0(d_header, nonce0, seed_state0);
+    if (have_h1 && lane_id == 1u)
+        kawpow_seed_keccak_lane0(d_header, nonce1, seed_state1);
+
+    __syncthreads();
+    if (!valid) return;
+
+    uint32_t z0 = 0, w0 = 0, z1 = 0, w1 = 0;
+    if (lane_id == 0u) {
+        z0 = fnv1a(FNV_OFFSET_BASIS, seed_state0[0]);
+        w0 = fnv1a(z0, seed_state0[1]);
+    }
+    if (have_h1 && lane_id == 1u) {
+        z1 = fnv1a(FNV_OFFSET_BASIS, seed_state1[0]);
+        w1 = fnv1a(z1, seed_state1[1]);
+    }
+    z0 = kawpow_broadcast_lane16(z0, 0);
+    w0 = kawpow_broadcast_lane16(w0, 0);
+    z1 = kawpow_broadcast_lane16(z1, 1);
+    w1 = kawpow_broadcast_lane16(w1, 1);
+
+    uint32_t m0[PROGPOW_REGS];
+    uint32_t m1[PROGPOW_REGS];
+    fill_mix_from_zw(z0, w0, lane_id, m0);
+    if (have_h1) fill_mix_from_zw(z1, w1, lane_id, m1);
+
+    __syncthreads();
+    if (have_h1)
+        progpow_main_loop_2way(m0, m1, l1_cache, d_dag, lane_id);
+    else
+        progpow_main_loop(m0, l1_cache, d_dag, lane_id);
+
+    uint32_t digest0[8], digest1[8];
+    if (have_h1)
+        progpow_reduce_distributed_2way(m0, m1, digest0, digest1, lane_id);
+    else
+        progpow_reduce_distributed(m0, digest0, lane_id);
+
+    const uint32_t word0 = lane_id < 8u ? digest0[lane_id] : 0u;
+    const uint32_t word1 = have_h1 && lane_id < 8u ? digest1[lane_id] : 0u;
+    #pragma unroll
+    for (uint32_t i = 0; i < 8u; ++i) {
+        digest0[i] = PROGPOW_BPERMUTE((threadIdx.x & ~15u) | i, word0);
+        digest1[i] = have_h1
+            ? PROGPOW_BPERMUTE((threadIdx.x & ~15u) | i, word1)
+            : 0u;
+    }
+
+    if (lane_id == 0u)
+        kawpow_final_keccak_lane0(nonce0, hash_id_0, seed_state0,
+            digest0[0], digest0[1], digest0[2], digest0[3],
+            digest0[4], digest0[5], digest0[6], digest0[7],
+            d_target, d_solutions, d_solution_flag, d_result_hashes);
+    if (have_h1 && lane_id == 1u)
+        kawpow_final_keccak_lane0(nonce1, hash_id_0 + 1u, seed_state1,
+            digest1[0], digest1[1], digest1[2], digest1[3],
+            digest1[4], digest1[5], digest1[6], digest1[7],
+            d_target, d_solutions, d_solution_flag, d_result_hashes);
+}
+#endif // TNN_KAWPOW_STUDY_EXT || TNN_KAWPOW_FUSED_2WAY
+
+#ifdef TNN_KAWPOW_FUSED_GROUPED
+__device__ __forceinline__ void kawpow_make_seed_state(
+    const uint32_t* __restrict__ d_header,
+    uint64_t nonce,
+    uint32_t state[25]);
+
+__device__ __forceinline__ uint32_t kawpow_fused_shuffle16(
+    uint32_t value, uint32_t source_lane)
+{
+#ifdef __HIP_PLATFORM_AMD__
+    // ds_bpermute takes a lane index within the current hardware wave.
+    // ProgPoW subdivides each wave into 16-lane hash groups, so retain the
+    // current subgroup's base lane instead of broadcasting from wave lane 0.
+    const uint32_t wave_lane = threadIdx.x % (uint32_t)warpSize;
+    const uint32_t subgroup_base = wave_lane & ~15u;
+    return __builtin_amdgcn_ds_bpermute(
+        (subgroup_base | (source_lane & 15u)) << 2, value);
+#else
+    return __shfl_sync(0xFFFFFFFFu, value, source_lane & 15u, 16);
+#endif
+}
+
+__device__ __forceinline__ void kawpow_fused_stage_digest(
+    uint32_t digest[8], uint32_t lane_id, uint32_t selected_lane,
+    uint32_t* digest_stage, uint32_t local_id)
+{
+    const uint32_t word = lane_id < 8u ? digest[lane_id] : 0u;
+    #pragma unroll
+    for (uint32_t i = 0; i < 8u; ++i)
+        digest[i] = kawpow_fused_shuffle16(word, i);
+
+    if (lane_id == selected_lane) {
+        #pragma unroll
+        for (uint32_t i = 0; i < 8u; ++i)
+            digest_stage[local_id * 8u + i] = digest[i];
+    }
+}
+
+extern "C" __global__ __launch_bounds__(KAWPOW_FUSED_BLOCK_SIZE, 2)
+void kawpow_hash_kernel_fused_grouped(
+    const uint32_t* __restrict__ d_header,
+    const uint32_t* __restrict__ d_dag,
+    uint64_t                     nonce_start,
+    uint32_t                     batch_size,
+    const uint64_t* __restrict__ d_target,
+    uint64_t* __restrict__       d_solutions,
+    uint32_t* __restrict__       d_solution_flag,
+    uint32_t                     block_number,
+    uint32_t* __restrict__       d_result_hashes,
+    const uint32_t* __restrict__ d_l1_cache)
+{
+    const uint32_t local_id = threadIdx.x;
+    const uint32_t global_id = blockIdx.x * blockDim.x + local_id;
+    const uint32_t lane_id = local_id & (PROGPOW_LANES - 1u);
+    const uint32_t group_base = local_id & ~(PROGPOW_LANES - 1u);
+    const uint32_t group_hash_base = blockIdx.x * blockDim.x + group_base;
+    const uint64_t nonce = nonce_start + (uint64_t)global_id;
+
+    extern __shared__ uint32_t lds_raw[];
+    uint32_t* __restrict__ l1_cache = lds_raw;
+    uint32_t* __restrict__ digest_stage =
+        lds_raw + PROGPOW_CACHE_WORDS;
+
+    cooperative_l1_fill(l1_cache, d_l1_cache);
+
+    // Keep the seed Keccak words live through ProgPoW for the final pass.
+    uint32_t state[25];
+    kawpow_make_seed_state(d_header, nonce, state);
+    __syncthreads();
+
+    #pragma unroll 1
+    for (uint32_t base = 0; base < PROGPOW_LANES;
+         base += KAWPOW_FUSED_GROUP_WIDTH) {
+        const uint32_t hash_id = group_hash_base + base;
+        if (hash_id >= batch_size) break;
+        const uint32_t active = min(
+            (uint32_t)KAWPOW_FUSED_GROUP_WIDTH, batch_size - hash_id);
+
+        uint32_t mix0[PROGPOW_REGS];
+        const uint64_t seed0 =
+            (uint64_t)kawpow_fused_shuffle16(state[0], base) |
+            ((uint64_t)kawpow_fused_shuffle16(state[1], base) << 32);
+        fill_mix(seed0, lane_id, mix0);
+        uint32_t digest0[8] = {};
+
+#if KAWPOW_FUSED_GROUP_WIDTH == 1
+        progpow_main_loop(mix0, l1_cache, d_dag, lane_id);
+        progpow_reduce_distributed(mix0, digest0, lane_id);
+        kawpow_fused_stage_digest(digest0, lane_id, base,
+                                 digest_stage, local_id);
+#elif KAWPOW_FUSED_GROUP_WIDTH == 2
+        if (active == 2u) {
+            uint32_t mix1[PROGPOW_REGS];
+            uint32_t digest1[8] = {};
+            const uint64_t seed1 =
+                (uint64_t)kawpow_fused_shuffle16(state[0], base + 1u) |
+                ((uint64_t)kawpow_fused_shuffle16(state[1], base + 1u) << 32);
+            fill_mix(seed1, lane_id, mix1);
+            progpow_main_loop_2way(mix0, mix1, l1_cache, d_dag, lane_id);
+            progpow_reduce_distributed_2way(
+                mix0, mix1, digest0, digest1, lane_id);
+            kawpow_fused_stage_digest(digest0, lane_id, base,
+                                     digest_stage, local_id);
+            kawpow_fused_stage_digest(digest1, lane_id, base + 1u,
+                                     digest_stage, local_id);
+        } else {
+            progpow_main_loop(mix0, l1_cache, d_dag, lane_id);
+            progpow_reduce_distributed(mix0, digest0, lane_id);
+            kawpow_fused_stage_digest(digest0, lane_id, base,
+                                     digest_stage, local_id);
+        }
+#else
+        if (active == 4u) {
+            uint32_t mix1[PROGPOW_REGS], mix2[PROGPOW_REGS], mix3[PROGPOW_REGS];
+            const uint64_t seed1 =
+                (uint64_t)kawpow_fused_shuffle16(state[0], base + 1u) |
+                ((uint64_t)kawpow_fused_shuffle16(state[1], base + 1u) << 32);
+            const uint64_t seed2 =
+                (uint64_t)kawpow_fused_shuffle16(state[0], base + 2u) |
+                ((uint64_t)kawpow_fused_shuffle16(state[1], base + 2u) << 32);
+            const uint64_t seed3 =
+                (uint64_t)kawpow_fused_shuffle16(state[0], base + 3u) |
+                ((uint64_t)kawpow_fused_shuffle16(state[1], base + 3u) << 32);
+            fill_mix(seed1, lane_id, mix1);
+            fill_mix(seed2, lane_id, mix2);
+            fill_mix(seed3, lane_id, mix3);
+            progpow_main_loop_4way(
+                mix0, mix1, mix2, mix3, l1_cache, d_dag, lane_id);
+            uint32_t digest1[8] = {}, digest2[8] = {}, digest3[8] = {};
+            progpow_reduce_distributed(mix0, digest0, lane_id);
+            progpow_reduce_distributed(mix1, digest1, lane_id);
+            progpow_reduce_distributed(mix2, digest2, lane_id);
+            progpow_reduce_distributed(mix3, digest3, lane_id);
+            kawpow_fused_stage_digest(digest0, lane_id, base,
+                                     digest_stage, local_id);
+            kawpow_fused_stage_digest(digest1, lane_id, base + 1u,
+                                     digest_stage, local_id);
+            kawpow_fused_stage_digest(digest2, lane_id, base + 2u,
+                                     digest_stage, local_id);
+            kawpow_fused_stage_digest(digest3, lane_id, base + 3u,
+                                     digest_stage, local_id);
+        } else {
+            if (active >= 2u) {
+                uint32_t mix1[PROGPOW_REGS], digest1[8] = {};
+                const uint64_t seed1 =
+                    (uint64_t)kawpow_fused_shuffle16(state[0], base + 1u) |
+                    ((uint64_t)kawpow_fused_shuffle16(state[1], base + 1u) << 32);
+                fill_mix(seed1, lane_id, mix1);
+                progpow_main_loop_2way(mix0, mix1, l1_cache, d_dag, lane_id);
+                progpow_reduce_distributed_2way(
+                    mix0, mix1, digest0, digest1, lane_id);
+                kawpow_fused_stage_digest(digest0, lane_id, base,
+                                         digest_stage, local_id);
+                kawpow_fused_stage_digest(digest1, lane_id, base + 1u,
+                                         digest_stage, local_id);
+            } else {
+                progpow_main_loop(mix0, l1_cache, d_dag, lane_id);
+                progpow_reduce_distributed(mix0, digest0, lane_id);
+                kawpow_fused_stage_digest(digest0, lane_id, base,
+                                         digest_stage, local_id);
+            }
+            if (active == 3u) {
+                const uint64_t seed2 =
+                    (uint64_t)kawpow_fused_shuffle16(state[0], base + 2u) |
+                    ((uint64_t)kawpow_fused_shuffle16(state[1], base + 2u) << 32);
+                uint32_t mix2[PROGPOW_REGS], digest2[8] = {};
+                fill_mix(seed2, lane_id, mix2);
+                progpow_main_loop(mix2, l1_cache, d_dag, lane_id);
+                progpow_reduce_distributed(mix2, digest2, lane_id);
+                kawpow_fused_stage_digest(digest2, lane_id, base + 2u,
+                                         digest_stage, local_id);
+            }
+        }
+#endif
+    }
+
+    __syncthreads();
+    if (global_id >= batch_size) return;
+
+    const uint32_t* my_digest = digest_stage + local_id * 8u;
+    kawpow_final_keccak_from_state(
+        nonce, global_id, state,
+        my_digest[0], my_digest[1], my_digest[2], my_digest[3],
+        my_digest[4], my_digest[5], my_digest[6], my_digest[7],
+        d_target, d_solutions, d_solution_flag, d_result_hashes);
+}
+#endif // TNN_KAWPOW_FUSED_GROUPED
+
+#ifdef TNN_KAWPOW_STUDY_EXT
+// Fused serial-group study kernel. Each lane computes one seed, then its
+// 16-lane group selects 16 seeds in sequence, stages each digest in LDS, and
+// finally computes one final Keccak per lane.
+extern "C" __global__ __launch_bounds__(256, 2)
+void kawpow_hash_kernel_study_serial_grouped(
+    const uint32_t* __restrict__ d_header,
+    const uint32_t* __restrict__ d_dag,
+    uint64_t                     nonce_start,
+    uint32_t                     batch_size,
+    const uint64_t* __restrict__ d_target,
+    uint64_t* __restrict__       d_solutions,
+    uint32_t* __restrict__       d_solution_flag,
+    uint32_t                     block_number,
+    uint32_t* __restrict__       d_result_hashes,
+    const uint32_t* __restrict__ d_l1_cache)
+{
+    const uint32_t local_id = threadIdx.x;
+    const uint32_t global_id = blockIdx.x * blockDim.x + local_id;
+    const uint32_t lane_id = local_id & 15u;
+    const uint32_t group_base = local_id & ~15u;
+    const uint32_t group_hash_base = blockIdx.x * blockDim.x + group_base;
+    const uint64_t nonce = nonce_start + (uint64_t)global_id;
+    const bool valid = global_id < batch_size;
+
+    // Keep the DAG prefix and one digest staging row per work-item in LDS.
+    extern __shared__ uint32_t lds_raw[];
+    uint32_t* __restrict__ l1_cache = lds_raw;
+    uint32_t* __restrict__ digest_stage = lds_raw + PROGPOW_CACHE_WORDS;
+    cooperative_l1_fill(l1_cache, d_l1_cache);
+
+    uint32_t seed_state[8];
+    kawpow_seed_keccak_lane0(d_header, nonce, seed_state);
+    __syncthreads();
+
+    #pragma unroll 1
+    for (uint32_t h = 0; h < PROGPOW_LANES; ++h) {
+        const uint32_t hash_id = group_hash_base + h;
+        if (hash_id >= batch_size) continue;
+
+        const uint32_t src_lane = (group_base & 63u) | h;
+        const uint32_t seed_lo = PROGPOW_BPERMUTE(src_lane, seed_state[0]);
+        const uint32_t seed_hi = PROGPOW_BPERMUTE(src_lane, seed_state[1]);
+        const uint64_t seed = (uint64_t)seed_lo | ((uint64_t)seed_hi << 32);
+
+        uint32_t mix[PROGPOW_REGS];
+        fill_mix(seed, lane_id, mix);
+        progpow_main_loop_study_direct(mix, l1_cache, d_dag, lane_id);
+
+        uint32_t digest[8];
+        progpow_reduce_full(mix, digest, lane_id);
+        if (lane_id == h) {
+            uint32_t* row = digest_stage + group_base * 8u + lane_id * 8u;
+            #pragma unroll
+            for (uint32_t i = 0; i < 8u; ++i)
+                row[i] = digest[i];
+        }
+    }
+
+    __syncthreads();
+    if (!valid) return;
+
+    const uint32_t* my_digest =
+        digest_stage + group_base * 8u + lane_id * 8u;
+    kawpow_final_keccak_lane0(nonce, global_id, seed_state,
+        my_digest[0], my_digest[1], my_digest[2], my_digest[3],
+        my_digest[4], my_digest[5], my_digest[6], my_digest[7],
+        d_target, d_solutions, d_solution_flag, d_result_hashes);
+}
+#endif // TNN_KAWPOW_STUDY_EXT
 
 #if defined(__HIP_PLATFORM_AMD__)
   // GFX10 / RDNA1
@@ -1192,6 +1717,30 @@ void kawpow_seed_kernel_seed64(
         reinterpret_cast<uint64_t*>(d_seed_digest + base),
         (uint64_t)z | ((uint64_t)w << 32));
 }
+
+#ifdef TNN_KAWPOW_STUDY_EXT
+// Compact study layout: one contiguous pair of words per hash. The active
+// production layout reuses an 8-word/hash slot, which spaces seed writes by
+// 32 bytes. This kernel changes only the seed placement.
+extern "C" __global__ __launch_bounds__(256)
+void kawpow_seed_kernel_study_compact_zw(
+    const uint32_t* __restrict__ d_header,
+    uint64_t                     nonce_start,
+    uint32_t                     batch_size,
+    uint32_t* __restrict__       d_seed_zw)
+{
+    const uint32_t hash_id = blockIdx.x * blockDim.x + threadIdx.x;
+    if (hash_id >= batch_size) return;
+
+    const uint64_t nonce = nonce_start + (uint64_t)hash_id;
+    uint32_t state[25];
+    kawpow_make_seed_state(d_header, nonce, state);
+    const uint32_t z = fnv1a(FNV_OFFSET_BASIS, state[0]);
+    const uint32_t w = fnv1a(z, state[1]);
+    store_nt_u64(reinterpret_cast<uint64_t*>(d_seed_zw + hash_id * 2u),
+                 (uint64_t)z | ((uint64_t)w << 32));
+}
+#endif
 
 extern "C" __global__ __launch_bounds__(256, 2)
 void kawpow_progpow_kernel_2way_seed64_digest(

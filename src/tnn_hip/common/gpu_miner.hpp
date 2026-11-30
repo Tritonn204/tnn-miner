@@ -80,7 +80,12 @@ public:
             throw std::invalid_argument("Job snapshot does not match GPU algorithm");
         }
         const bool is_dev = snapshot.is_dev;
+        const bool is_kawpow = snapshot.algo_id == ALGO_KAWPOW;
+        const auto period = static_cast<int64_t>(snapshot.block_height / 3);
         published_jobs_.publish(std::move(snapshot));
+        if (!is_dev && is_kawpow) {
+            user_period_.store(period, std::memory_order_release);
+        }
         if (is_dev) {
             dev_work_valid_.store(true, std::memory_order_release);
         } else {
@@ -193,7 +198,6 @@ public:
 
     void set_dev_dep(const std::string& key, int64_t value) {
         algo_->set_dev_dep(key, value);
-        if (key == "period") dev_period_.store(value, std::memory_order_release);
     }
 
     // Force-apply pending deps on the calling thread (init thread, before worker starts).
@@ -376,6 +380,13 @@ private:
                         job_snapshot.raw_target = batch_raw_target;
                     }
                 }
+                if (job_snapshot.algo_id == ALGO_KAWPOW) {
+                    const auto period = static_cast<int64_t>(job_snapshot.block_height / 3);
+                    if (job_snapshot.is_dev)
+                        algo_->set_dev_dep("period", period);
+                    else
+                        algo_->set_dep("period", period);
+                }
                 if (algo_->get_config().prepare_batch_fn || algo_->get_config().collect_batch_fn) {
                     algo_->set_job_snapshot(job_snapshot);
                 }
@@ -507,7 +518,6 @@ private:
 
     // Period tracking for session-based dev fee
     std::atomic<int64_t> user_period_{-1};
-    std::atomic<int64_t> dev_period_{-1};
 
     std::thread miner_thread_;
     SolutionBuilder solution_builder_;

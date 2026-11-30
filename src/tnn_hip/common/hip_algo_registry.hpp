@@ -6,6 +6,10 @@
 #include <functional>
 #include <mutex>
 #include <deque>
+#include <cmath>
+#include <chrono>
+#include <cstring>
+#include <random>
 #include <unordered_map>
 #include <unordered_set>
 
@@ -27,6 +31,7 @@
 #include <ethash/ethash.hpp>
 #include <ethash/ethash-internal.hpp>
 #include <ethash/kawpow_coins.h>
+#include <ethash/progpow.hpp>
 #include <crypto/kawpow/kawpow_algo.h>
 #include "../crypto/kawpow/kawpow_proggen.hpp"
 #endif
@@ -1292,10 +1297,85 @@ inline AlgoConfig XELIS_V3_CONFIG = {
 
 // Number of periods to compile for benchmarking (measures average across programs)
 static constexpr int KAWPOW_BENCH_PERIODS = 1;
-// Base block number for bench programs — approximate current RVN chain height.
-// Avoids degenerate period-0 seed (all-zero FNV input). Period = block/3.
-static constexpr int KAWPOW_BENCH_BASE_BLOCK = 7500;
+static constexpr int KAWPOW_FUSED_WIDTHS[] = {1, 2, 4};
+static constexpr int KAWPOW_FUSED_WIDTH_COUNT = 3;
+static constexpr int KAWPOW_TPB_CANDIDATES[] = {32, 64, 96, 128, 160, 192, 224, 256};
+static constexpr int KAWPOW_TPB_CANDIDATE_COUNT =
+    sizeof(KAWPOW_TPB_CANDIDATES) / sizeof(KAWPOW_TPB_CANDIDATES[0]);
+static constexpr int KAWPOW_VALIDATION_BLOCK = 7500;
+static constexpr int KAWPOW_TUNE_CACHE_EPOCH_TOLERANCE = 4;
+static constexpr char KAWPOW_VALIDATION_HEADER_HEX[] =
+    "1111111111111111111111111111111111111111111111111111111111111111";
+static constexpr uint64_t KAWPOW_VALIDATION_NONCE = 0x100ULL;
+static constexpr uint32_t KAWPOW_VALIDATION_BATCHES[] = {19u, 259u};
+static constexpr uint32_t KAWPOW_LANES_PER_HASH = 16u;
+static constexpr uint32_t KAWPOW_2WAY_HASHES_PER_GROUP = 2u;
+// Keep performance tuning aligned with the block-0 reference benchmark.
+static constexpr int KAWPOW_BENCH_BASE_BLOCK = 0;
 static constexpr size_t KAWPOW_INTERMEDIATE_WORDS = 8;
+
+inline ethash::hash256 kawpow_validation_header()
+{
+    ethash::hash256 header{};
+    auto nibble = [](char c) -> uint8_t {
+        return (uint8_t)(c <= '9' ? c - '0' : c - 'a' + 10);
+    };
+    for (size_t i = 0; i < 32; ++i) {
+        header.bytes[i] = (uint8_t)((nibble(KAWPOW_VALIDATION_HEADER_HEX[i * 2]) << 4) |
+                                     nibble(KAWPOW_VALIDATION_HEADER_HEX[i * 2 + 1]));
+    }
+    return header;
+}
+
+constexpr uint32_t kawpow_2way_hashes_per_block(uint32_t block_threads)
+{
+    return (block_threads / KAWPOW_LANES_PER_HASH) * KAWPOW_2WAY_HASHES_PER_GROUP;
+}
+
+inline int kawpow_2way_grid_for_batch(uint32_t batch_size, uint32_t block_threads)
+{
+    const uint32_t hashes_per_block = kawpow_2way_hashes_per_block(block_threads);
+    return hashes_per_block == 0u ? 0 :
+        (int)((batch_size + hashes_per_block - 1u) / hashes_per_block);
+}
+
+inline bool kawpow_hash_words_match(const uint32_t* words,
+                                    const ethash::hash256& expected)
+{
+    for (size_t i = 0; i < 32; ++i) {
+        const uint8_t byte = (uint8_t)(words[i / 4] >> ((i & 3u) * 8u));
+        if (byte != expected.bytes[i]) return false;
+    }
+    return true;
+}
+
+inline std::string kawpow_hash_hex(const ethash::hash256& hash)
+{
+    static constexpr char hex[] = "0123456789abcdef";
+    std::string text;
+    text.reserve(64);
+    for (uint8_t byte : hash.bytes) {
+        text.push_back(hex[byte >> 4]);
+        text.push_back(hex[byte & 0x0fu]);
+    }
+    return text;
+}
+
+inline std::string kawpow_words_hex(const uint32_t* words, size_t count)
+{
+    static constexpr char hex[] = "0123456789abcdef";
+    std::string text;
+    text.reserve(count * 8u);
+    for (size_t i = 0; i < count; ++i) {
+        uint32_t word = words[i];
+        for (int byte = 0; byte < 4; ++byte, word >>= 8) {
+            const uint8_t value = (uint8_t)word;
+            text.push_back(hex[value >> 4]);
+            text.push_back(hex[value & 0x0fu]);
+        }
+    }
+    return text;
+}
 
 inline std::vector<std::string> kawpow_rtc_options(const oroDeviceProp_t& props, int device_id)
 {
@@ -1333,10 +1413,25 @@ inline int kawpow_bench_block() {
     return (v >= 0) ? v : KAWPOW_BENCH_BASE_BLOCK;
 }
 
+inline constexpr bool kawpow_tune_epoch_cache_compatible(int cached_epoch, int current_epoch)
+{
+    const int64_t delta = (int64_t)cached_epoch - (int64_t)current_epoch;
+    return delta >= -KAWPOW_TUNE_CACHE_EPOCH_TOLERANCE &&
+           delta <= KAWPOW_TUNE_CACHE_EPOCH_TOLERANCE;
+}
+
+static_assert(kawpow_tune_epoch_cache_compatible(10, 10));
+static_assert(kawpow_tune_epoch_cache_compatible(10, 14));
+static_assert(kawpow_tune_epoch_cache_compatible(14, 10));
+static_assert(!kawpow_tune_epoch_cache_compatible(10, 15));
+static_assert(!kawpow_tune_epoch_cache_compatible(15, 10));
+
 enum class KawPowStrategy : uint8_t {
     Mono        = 0,  // Single monolithic kernel (seed keccak + progpow + final keccak)
     Split2Way   = 4,  // 3 kernels: seed → progpow_2way → final (2 hashes per group)
     Split4Way   = 5,
+    Fused2Way   = 6,  // Legacy one-pair-per-group schedule (diagnostic only)
+    Fused        = 7, // Generic fused schedule; width is a separate tune key
 };
 
 // Per-device KawPow state (DAG, epoch info).
@@ -1359,11 +1454,13 @@ struct KawPowLiveState {
     bool current_mode_valid = false;
 
     oroModule_t   live_module = nullptr;
+    oroModule_t   live_fused_modules[KAWPOW_FUSED_WIDTH_COUNT] = {};
     oroFunction_t live_mono_kernel = nullptr;
     oroFunction_t live_seed_kernel = nullptr;
     oroFunction_t live_progpow_2way_kernel = nullptr;
     oroFunction_t live_progpow_4way_kernel = nullptr;
     oroFunction_t live_final_kernel = nullptr;
+    oroFunction_t live_fused_kernels[KAWPOW_FUSED_WIDTH_COUNT] = {};
 
     bool alloc_dag(size_t bytes, size_t align = 256, int device_id = 0) {
         oroFreeAligned(dag_alloc);
@@ -1400,6 +1497,11 @@ struct KawPowLiveState {
             oroModuleUnload(live_module);
             live_module = nullptr;
         }
+        for (int i = 0; i < KAWPOW_FUSED_WIDTH_COUNT; ++i) {
+            if (live_fused_modules[i]) oroModuleUnload(live_fused_modules[i]);
+            live_fused_modules[i] = nullptr;
+            live_fused_kernels[i] = nullptr;
+        }
         live_mono_kernel = nullptr;
         live_seed_kernel = nullptr;
         live_progpow_2way_kernel = nullptr;
@@ -1415,11 +1517,13 @@ struct KawPowAlgoData {
 
     // Multi-period bench: compiled kernels for periods 0..N-1
     oroModule_t   period_modules[KAWPOW_BENCH_PERIODS] = {};
+    oroModule_t   period_fused_modules[KAWPOW_BENCH_PERIODS][KAWPOW_FUSED_WIDTH_COUNT] = {};
     oroFunction_t period_mono_kernels[KAWPOW_BENCH_PERIODS] = {};
     oroFunction_t period_seed_kernels[KAWPOW_BENCH_PERIODS] = {};
     oroFunction_t period_progpow_2way_kernels[KAWPOW_BENCH_PERIODS] = {};
     oroFunction_t period_progpow_4way_kernels[KAWPOW_BENCH_PERIODS] = {};
     oroFunction_t period_final_kernels[KAWPOW_BENCH_PERIODS] = {};
+    oroFunction_t period_fused_kernels[KAWPOW_BENCH_PERIODS][KAWPOW_FUSED_WIDTH_COUNT] = {};
     int           num_period_kernels = 0;
 
     // Strategy selection
@@ -1488,6 +1592,54 @@ inline size_t kawpow_shared_mem_mono(int block_size)
 inline size_t kawpow_shared_mem_split(int /*block_size*/)
 {
   return 16384;
+}
+
+// Fused 2-way keeps two 8-word seed states per 16-lane group in LDS.
+inline size_t kawpow_shared_mem_fused_2way(int block_size)
+{
+  return 16384 + (size_t)block_size * sizeof(uint32_t);
+}
+
+inline size_t kawpow_shared_mem_fused_grouped(int block_size)
+{
+  return 16384 + (size_t)block_size * 8u * sizeof(uint32_t);
+}
+
+inline int kawpow_fused_grid_for_batch(uint32_t batch_size, int block_size)
+{
+    return block_size > 0
+        ? (int)((batch_size + (uint32_t)block_size - 1u) / (uint32_t)block_size)
+        : 0;
+}
+
+inline oroError_t kawpow_launch_fused_grouped(
+    oroFunction_t fused_fn,
+    uint32_t* d_header, uint32_t* d_dag, uint64_t nonce_start,
+    uint32_t batch_size, uint64_t* d_target, uint64_t* d_solutions,
+    uint32_t* d_solution_flag, uint32_t block_number,
+    uint32_t* d_result_hashes, uint32_t* d_l1_cache,
+    int grid, oroStream_t stream, int block = 256)
+{
+    void* args[] = { &d_header, &d_dag, &nonce_start, &batch_size,
+                     &d_target, &d_solutions, &d_solution_flag, &block_number,
+                     &d_result_hashes, &d_l1_cache };
+    return oroModuleLaunchKernel(fused_fn, grid, 1, 1, block, 1, 1,
+        kawpow_shared_mem_fused_grouped(block), stream, args, nullptr);
+}
+
+inline oroError_t kawpow_launch_fused_2way(
+    oroFunction_t fused_fn,
+    uint32_t* d_header, uint32_t* d_dag, uint64_t nonce_start,
+    uint32_t batch_size, uint64_t* d_target, uint64_t* d_solutions,
+    uint32_t* d_solution_flag, uint32_t block_number,
+    uint32_t* d_result_hashes, uint32_t* d_l1_cache,
+    int grid, int block, oroStream_t stream)
+{
+    void* args[] = { &d_header, &d_dag, &nonce_start, &batch_size,
+                     &d_target, &d_solutions, &d_solution_flag, &block_number,
+                     &d_result_hashes, &d_l1_cache };
+    return oroModuleLaunchKernel(fused_fn, grid, 1, 1, block, 1, 1,
+        kawpow_shared_mem_fused_2way(block), stream, args, nullptr);
 }
 
 // Default: mono (used by framework for calc_shared_mem)
@@ -1564,6 +1716,82 @@ inline std::string kawpow_source_transform(const std::string& source, int device
     return src;
 }
 
+// Full JIT source is intentionally never dumped by default. Study runs can
+// opt in by naming an existing, ignored output directory explicitly.
+inline void kawpow_dump_fused_source_if_requested(
+    const std::string& source, int block_number, int width)
+{
+    const char* directory = std::getenv("TNN_KAWPOW_DUMP_FUSED_DIR");
+    if (!directory || !directory[0]) return;
+
+    std::string path(directory);
+    if (path.back() != '/' && path.back() != '\\') path += '\\';
+    path += "kawpow_fused_block" + std::to_string(block_number) +
+            "_w" + std::to_string(width) + ".hip";
+    FILE* output = std::fopen(path.c_str(), "wb");
+    if (!output) {
+        std::fprintf(stderr, "[KawPow] Fused source dump failed: %s\n", path.c_str());
+        return;
+    }
+    const size_t written = std::fwrite(source.data(), 1, source.size(), output);
+    std::fclose(output);
+    if (written == source.size())
+        std::printf("[KawPow] Wrote opt-in fused source dump: %s\n", path.c_str());
+    else
+        std::fprintf(stderr, "[KawPow] Fused source dump incomplete: %s\n", path.c_str());
+}
+
+// Shared by live initialization, epoch rebuilds, and the HIP test harness so
+// those paths cannot disagree about the light-cache input or launch arguments.
+inline bool kawpow_generate_dag(oroFunction_t dag_fn,
+                                const ethash::epoch_context& ctx,
+                                uint32_t* d_dag,
+                                int device_id,
+                                const char* tag,
+                                double* elapsed_seconds = nullptr)
+{
+    uint32_t num_cache_items = (uint32_t)ctx.light_cache_num_items;
+    const size_t cache_bytes = (size_t)num_cache_items * 64u;
+    uint32_t* d_light_cache = nullptr;
+    oroError_t err = oroMalloc((oroDeviceptr*)&d_light_cache, cache_bytes);
+    if (err != oroSuccess) {
+        fprintf(stderr, "[KawPow] GPU %d: %sLight cache alloc failed: %s\n",
+                device_id, tag, tnn_error_string(err));
+        return false;
+    }
+
+    err = oroMemcpyHtoD((oroDeviceptr)d_light_cache, ctx.light_cache, cache_bytes);
+    if (err != oroSuccess) {
+        fprintf(stderr, "[KawPow] GPU %d: %sLight cache upload failed: %s\n",
+                device_id, tag, tnn_error_string(err));
+        oroFree((oroDeviceptr)d_light_cache);
+        return false;
+    }
+
+    uint32_t dag_items = (uint32_t)(ctx.full_dataset_num_items / 2);
+    constexpr int block_size = 256;
+    const int grid_size = (int)((dag_items + block_size - 1u) / block_size);
+    void* args[] = { &d_light_cache, &d_dag, &num_cache_items, &dag_items };
+
+    const auto begin = std::chrono::steady_clock::now();
+    err = oroModuleLaunchKernel(dag_fn, grid_size, 1, 1,
+        block_size, 1, 1, 0, nullptr, args, nullptr);
+    if (err == oroSuccess) err = oroDeviceSynchronize();
+    const auto end = std::chrono::steady_clock::now();
+    oroFree((oroDeviceptr)d_light_cache);
+
+    if (err != oroSuccess) {
+        fprintf(stderr, "[KawPow] GPU %d: %sDAG generation failed: %s\n",
+                device_id, tag, tnn_error_string(err));
+        return false;
+    }
+
+    if (elapsed_seconds) {
+        *elapsed_seconds = std::chrono::duration<double>(end - begin).count();
+    }
+    return true;
+}
+
 // Pre-tune setup: generate DAG at bench epoch, upload to GPU
 inline bool kawpow_pre_tune(const KernelMap& kernels, const oroDeviceProp_t& props,
                              int device_id, void** algo_data)
@@ -1579,8 +1807,13 @@ inline bool kawpow_pre_tune(const KernelMap& kernels, const oroDeviceProp_t& pro
 
     auto* kp = new KawPowAlgoData();
     auto& ls = kp->live;
-    kp->block_number = 0;
+    kp->block_number = (uint32_t)kawpow_bench_block();
     ls.current_epoch = epoch;
+    // The initial module uses placeholder DAG constants; force the first live
+    // dependency flush to compile the actual period-specific mining kernels.
+    ls.current_period = -1;
+    ls.current_is_dev = false;
+    ls.current_mode_valid = true;
     ls.dag_num_items = (uint32_t)(ctx->full_dataset_num_items / 2);
     size_t dag_words =
         (size_t)ls.dag_num_items * (64);  // base + w0 clone
@@ -1608,24 +1841,6 @@ inline bool kawpow_pre_tune(const KernelMap& kernels, const oroDeviceProp_t& pro
         return false;
     }
 
-    // ---- Upload light cache to GPU ----
-    uint32_t num_cache_items = (uint32_t)ctx->light_cache_num_items;
-    size_t cache_bytes = (size_t)num_cache_items * 64; // 16 uint32 per hash512
-    // uint32_t* d_light_cache = nullptr;
-    // auto err = oroMalloc((oroDeviceptr*)&d_light_cache, cache_bytes);
-    // if (err != oroSuccess) {
-    //     fprintf(stderr, "[KawPow] GPU %d: Light cache alloc failed: %s\n",
-    //             device_id, tnn_error_string(err));
-    //     ls.free_dag();
-    //     delete kp;
-    //     return false;
-    // }
-    // oroMemcpy(d_light_cache, ctx->light_cache, cache_bytes, oroMemcpyHostToDevice);
-
-    // printf("[KawPow] GPU %d: Light cache uploaded (%.1f MB, %u items)\n",
-    //        device_id, cache_bytes / (1024.0 * 1024.0), num_cache_items);
-    // fflush(stdout);
-
     // ---- Compile DAG gen kernel ----
     auto& compiler = RTCCompiler::instance();
 
@@ -1641,38 +1856,23 @@ inline bool kawpow_pre_tune(const KernelMap& kernels, const oroDeviceProp_t& pro
                                                 "ethash_dag_gen_kernel", dag_opts, device_id);
     if (!dag_ck.function) {
         fprintf(stderr, "[KawPow] GPU %d: DAG gen kernel compile failed\n", device_id);
-        // oroFree((oroDeviceptr)d_light_cache);
         ls.free_dag();
         delete kp;
         return false;
     }
 
     // ---- Launch DAG gen kernel ----
-    auto t0 = std::chrono::steady_clock::now();
-
-    uint32_t dag_items = ls.dag_num_items;
-    int block_size = 256;
-    int grid_size = (dag_items + block_size - 1) / block_size;
-
-    void* dag_args[] = { &ls.d_dag, &ls.d_dag, &num_cache_items, &dag_items };
-    auto err = oroModuleLaunchKernel(dag_ck.function, grid_size, 1, 1, block_size, 1, 1,
-                                 0, nullptr, dag_args, nullptr);
-    if (err != oroSuccess) {
-        fprintf(stderr, "[KawPow] GPU %d: DAG gen kernel launch failed: %s\n",
-                device_id, tnn_error_string(err));
-        // oroFree((oroDeviceptr)d_light_cache);
+    double dag_gen_seconds = 0.0;
+    if (!kawpow_generate_dag(dag_ck.function, *ctx, ls.d_dag, device_id,
+                             "", &dag_gen_seconds)) {
+        (void)oroModuleUnload(dag_ck.module);
         ls.free_dag();
         delete kp;
         return false;
     }
-    oroDeviceSynchronize();
-
-    auto t1 = std::chrono::steady_clock::now();
     printf("[KawPow] GPU %d: DAG generated on GPU in %.2fs\n",
-           device_id, std::chrono::duration<double>(t1 - t0).count());
+           device_id, dag_gen_seconds);
     fflush(stdout);
-
-    // oroFree((oroDeviceptr)d_light_cache);
 
     // L1 cache source is the first 16 KiB of the DAG allocation.
     ls.d_l1_cache = ls.d_dag;
@@ -1720,6 +1920,33 @@ inline bool kawpow_pre_tune(const KernelMap& kernels, const oroDeviceProp_t& pro
                 oroModuleGetFunction(&kp->period_progpow_2way_kernels[p],    ck.module, "kawpow_progpow_kernel_2way_seed64_digest");
                 oroModuleGetFunction(&kp->period_final_kernels[p],           ck.module, "kawpow_final_kernel_reseed_seed64_digest");
 
+                // Compile each fused width independently. A failing variant
+                // is omitted without affecting the portable split kernels.
+                for (int wi = 0; wi < KAWPOW_FUSED_WIDTH_COUNT; ++wi) {
+                    const int width = KAWPOW_FUSED_WIDTHS[wi];
+                    std::vector<std::string> fused_opts = opts;
+                    fused_opts.emplace_back("-DTNN_KAWPOW_FUSED_GROUPED=1");
+                    try {
+                        std::string fused_src =
+                            kawpow_proggen::inject_fused_schedule(src, width);
+                        kawpow_dump_fused_source_if_requested(fused_src, block_num, width);
+                        std::string fused_name = "kawpow_fused_w" +
+                            std::to_string(width) + "_p" + std::to_string(p) + ".hip";
+                        auto fused_ck = compiler.compile_from_source(
+                            fused_src, fused_name, "kawpow_hash_kernel_fused_grouped",
+                            fused_opts, device_id);
+                        if (fused_ck.function) {
+                            kp->period_fused_modules[p][wi] = fused_ck.module;
+                            kp->period_fused_kernels[p][wi] = fused_ck.function;
+                        } else if (fused_ck.module) {
+                            oroModuleUnload(fused_ck.module);
+                        }
+                    } catch (const std::exception& e) {
+                        fprintf(stderr, "[KawPow] GPU %d: fused width %d unavailable for period %d: %s\n",
+                                device_id, width, p, e.what());
+                    }
+                }
+
                 compiled_ok++;
             } else {
                 fprintf(stderr, "[KawPow] GPU %d: Failed to compile period %d\n", device_id, p);
@@ -1733,19 +1960,6 @@ inline bool kawpow_pre_tune(const KernelMap& kernels, const oroDeviceProp_t& pro
                std::chrono::duration<double>(ct1 - ct0).count());
         fflush(stdout);
 
-        // Dump first period's fully-injected source for standalone optimization
-        {
-            int block_num = kawpow_bench_block();
-            std::string dump_src = kawpow_proggen::inject_program(base_src, block_num);
-            const char* dump_path = "kawpow_bench_kernel.hip";
-            FILE* f = fopen(dump_path, "w");
-            if (f) {
-                fwrite(dump_src.data(), 1, dump_src.size(), f);
-                fclose(f);
-                printf("[KawPow] GPU %d: Dumped bench kernel source → %s\n", device_id, dump_path);
-            }
-            fflush(stdout);
-        }
     }
 
     *algo_data = kp;
@@ -1807,7 +2021,8 @@ inline bool kawpow_occupancy_tune(TuningResult& result, const oroDeviceProp_t& p
 
     constexpr int BATCH_MULTIPLIER = 64;
     int pp_grid = pp_bpc * CUs * BATCH_MULTIPLIER;
-    uint32_t split_batch = (uint32_t)pp_grid * (uint32_t)pp_block / 8u;
+    uint32_t split_batch = (uint32_t)pp_grid *
+        kawpow_2way_hashes_per_block((uint32_t)pp_block);
 
     KawPowScratchBuffer tune_scratch;
 
@@ -1831,21 +2046,102 @@ inline bool kawpow_occupancy_tune(TuningResult& result, const oroDeviceProp_t& p
     uint64_t* bt   = reinterpret_cast<uint64_t*>(bt_alloc.aligned);
     uint64_t* bsol = reinterpret_cast<uint64_t*>(bsol_alloc.aligned);
     
-    // Throughput tune should not exercise the solution-reporting atomic path.
-    // Live targets are rare-share targets; all-ones makes every hash a share.
+    // Use the same stable fixture as --hip-test-kawpow.
+    const ethash::hash256 tune_header_hash = kawpow_validation_header();
+    uint32_t tune_header[8] = {};
+    std::memcpy(tune_header, tune_header_hash.word32s, sizeof(tune_header));
     uint64_t tune_target[4] = {0, 0, 0, 0};
+    oroMemcpy(bh, tune_header, sizeof(tune_header), oroMemcpyHostToDevice);
     oroMemcpy(bt, tune_target, 32, oroMemcpyHostToDevice);
     oroMemset((oroDeviceptr)bsol, 0, 8 + 1024 * 40);
 
     uint32_t* hdr = (uint32_t*)bh;
     uint32_t* dag = kp->live.d_dag;
     uint32_t* l1 = kp->live.d_l1_cache;
-    uint64_t nonce = 0;
+    uint64_t nonce = KAWPOW_VALIDATION_NONCE;
     uint32_t* rh = nullptr;
 
     oroFunction_t seed_fn = kp->period_seed_kernels[0];
     oroFunction_t pp_fn   = kp->period_progpow_2way_kernels[0];
     oroFunction_t final_fn = kp->period_final_kernels[0];
+
+    // Gate each candidate directly against the CPU oracle before timing it.
+    bool fused_validated[KAWPOW_FUSED_WIDTH_COUNT]
+                        [KAWPOW_TPB_CANDIDATE_COUNT] = {};
+    const uint32_t validation_max_batch = *std::max_element(
+        std::begin(KAWPOW_VALIDATION_BATCHES),
+        std::end(KAWPOW_VALIDATION_BATCHES));
+    auto tune_oracle_ctx = ethash::create_epoch_context(
+        ethash::get_epoch_number(kawpow_bench_block()));
+    AlignedDevAlloc validation_hash_alloc{}, validation_scratch_alloc{};
+    const size_t validation_hash_bytes =
+        (size_t)validation_max_batch * 16u * sizeof(uint32_t);
+    const size_t validation_scratch_bytes =
+        (size_t)validation_max_batch * KAWPOW_INTERMEDIATE_WORDS * sizeof(uint32_t);
+    const bool validation_alloc_ok =
+        oroMallocAligned(validation_hash_alloc, validation_hash_bytes, 64) == oroSuccess &&
+        oroMallocAligned(validation_scratch_alloc, validation_scratch_bytes, 64) == oroSuccess;
+    uint32_t* validation_scratch =
+        reinterpret_cast<uint32_t*>(validation_scratch_alloc.aligned);
+    const bool oracle_available = validation_alloc_ok && tune_oracle_ctx != nullptr;
+    std::vector<uint32_t> validation_hashes(
+        (size_t)validation_max_batch * 16u);
+    if (!oracle_available)
+        fprintf(stderr, "[KawPow] GPU %d: CPU-oracle setup unavailable; correctness candidates will be skipped\n",
+                device_id);
+
+    for (int wi = 0; wi < KAWPOW_FUSED_WIDTH_COUNT; ++wi) {
+        const int width = KAWPOW_FUSED_WIDTHS[wi];
+        oroFunction_t candidate = kp->period_fused_kernels[0][wi];
+        for (int ti = 0; ti < KAWPOW_TPB_CANDIDATE_COUNT; ++ti) {
+            const int block = KAWPOW_TPB_CANDIDATES[ti];
+            bool valid = oracle_available && candidate != nullptr;
+            for (uint32_t validation_batch : KAWPOW_VALIDATION_BATCHES) {
+                if (!valid) break;
+                const size_t bytes = (size_t)validation_batch * 16u * sizeof(uint32_t);
+                oroMemset((oroDeviceptr)validation_hash_alloc.aligned, 0, bytes);
+                const int grid = kawpow_fused_grid_for_batch(validation_batch, block);
+                const auto launch_err = kawpow_launch_fused_grouped(
+                    candidate, hdr, dag, nonce, validation_batch, bt, bsol, nullptr,
+                    (uint32_t)kawpow_bench_block(),
+                    reinterpret_cast<uint32_t*>(validation_hash_alloc.aligned), l1,
+                    grid, stream, block);
+                if (launch_err != oroSuccess || oroStreamSynchronize(stream) != oroSuccess ||
+                    oroMemcpy(validation_hashes.data(), validation_hash_alloc.aligned,
+                        bytes, oroMemcpyDeviceToHost) != oroSuccess) {
+                    valid = false;
+                    break;
+                }
+                for (uint32_t hash_id = 0; hash_id < validation_batch; ++hash_id) {
+                    const auto expected = progpow::hash(
+                        *tune_oracle_ctx, kawpow_bench_block(), tune_header_hash,
+                        nonce + hash_id, *currentKawpowPadding);
+                    const uint32_t* result = validation_hashes.data() + hash_id * 16u;
+                    if (!kawpow_hash_words_match(result, expected.mix_hash) ||
+                        !kawpow_hash_words_match(result + 8, expected.final_hash)) {
+                        fprintf(stderr,
+                            "[KawPow] GPU %d: fused width %d TPB %d CPU-oracle failed batch=%u hash=%u\n",
+                            device_id, width, block, validation_batch, hash_id);
+                        valid = false;
+                        break;
+                    }
+                }
+            }
+            fused_validated[wi][ti] = valid;
+            printf("[KawPow] GPU %d: fused width %d TPB %d CPU-oracle %s\n",
+                   device_id, width, block,
+                   valid ? "passed" : (candidate ? "failed" : "not compiled"));
+        }
+    }
+
+    // Keep the launch scratch large enough for the occupancy-sized seed sweep.
+    // The CPU-oracle check owns a separate small allocation and must never
+    // leave this buffer sized only for its validation batches.
+    if (!tune_scratch.ensure(split_batch)) {
+        fprintf(stderr, "[KawPow] GPU %d: failed to restore tune scratch capacity\n",
+                device_id);
+        return false;
+    }
 
     // ---- Sweep seed_tpb ----
     // Capped to 128 to match __launch_bounds__(128, 8) on seed/final kernels
@@ -1924,6 +2220,53 @@ inline bool kawpow_occupancy_tune(TuningResult& result, const oroDeviceProp_t& p
     struct TpbCandidate { int tpb; int bpc; double ns; };
     TpbCandidate tpb_candidates[32];
     int n_tpb_candidates = 0;
+    auto validate_split_tpb = [&](uint32_t pp_tpb) -> bool {
+        if (!oracle_available) return false;
+
+        for (uint32_t validation_batch : KAWPOW_VALIDATION_BATCHES) {
+            const size_t bytes = (size_t)validation_batch * 16u * sizeof(uint32_t);
+            oroMemset((oroDeviceptr)validation_hash_alloc.aligned, 0, bytes);
+            oroMemset((oroDeviceptr)bsol, 0, 8 + 1024 * 40);
+            const int validation_grid =
+                kawpow_2way_grid_for_batch(validation_batch, pp_tpb);
+            kawpow_launch_split(seed_fn, pp_fn, final_fn,
+                hdr, dag, nonce, validation_batch, bt, bsol, nullptr,
+                reinterpret_cast<uint32_t*>(validation_hash_alloc.aligned), l1,
+                validation_scratch, validation_grid, (int)pp_tpb,
+                128, 128, stream);
+            if (oroStreamSynchronize(stream) != oroSuccess ||
+                oroMemcpy(validation_hashes.data(), validation_hash_alloc.aligned,
+                    bytes, oroMemcpyDeviceToHost) != oroSuccess) {
+                fprintf(stderr,
+                    "[KawPow] GPU %d: split TPB %u launch/readback failed at batch=%u\n",
+                    device_id, pp_tpb, validation_batch);
+                return false;
+            }
+
+            for (uint32_t hash_id = 0; hash_id < validation_batch; ++hash_id) {
+                const auto expected = progpow::hash(
+                    *tune_oracle_ctx, kawpow_bench_block(), tune_header_hash,
+                    nonce + hash_id, *currentKawpowPadding);
+                const uint32_t* output = validation_hashes.data() + hash_id * 16u;
+                const bool mix_ok = kawpow_hash_words_match(output, expected.mix_hash);
+                const bool final_ok = kawpow_hash_words_match(output + 8, expected.final_hash);
+                if (!mix_ok || !final_ok) {
+                    const std::string expected_mix = kawpow_hash_hex(expected.mix_hash);
+                    const std::string actual_mix = kawpow_words_hex(output, 8);
+                    const std::string expected_final = kawpow_hash_hex(expected.final_hash);
+                    const std::string actual_final = kawpow_words_hex(output + 8, 8);
+                    fprintf(stderr,
+                        "[KawPow] GPU %d: split TPB %u CPU-oracle failed batch=%u hash=%u (mix=%s final=%s) got=%s/%s expected=%s/%s\n",
+                        device_id, pp_tpb, validation_batch, hash_id,
+                        mix_ok ? "ok" : "mismatch", final_ok ? "ok" : "mismatch",
+                        actual_mix.c_str(), actual_final.c_str(),
+                        expected_mix.c_str(), expected_final.c_str());
+                    return false;
+                }
+            }
+        }
+        return true;
+    };
     {
         printf("[KawPow] GPU %d: TPB quick scan (2Way): ", device_id);
         fflush(stdout);
@@ -1934,9 +2277,16 @@ inline bool kawpow_occupancy_tune(TuningResult& result, const oroDeviceProp_t& p
                 &max_blocks, scan_fn, tbs, kawpow_shared_mem_split(tbs));
             if (max_blocks <= 0) continue;
 
+            if (!validate_split_tpb((uint32_t)tbs)) {
+                printf("%d(oracle-fail) ", tbs);
+                fflush(stdout);
+                continue;
+            }
+
             int trial_grid = max_blocks * CUs * 4;
-            // 2-way: each 16-thread group processes 2 hashes → /8u
-            uint32_t trial_batch = (uint32_t)trial_grid * (uint32_t)tbs / 8u;
+            const uint32_t hashes_per_block =
+                kawpow_2way_hashes_per_block((uint32_t)tbs);
+            uint32_t trial_batch = (uint32_t)trial_grid * hashes_per_block;
             if (!tune_scratch.ensure(trial_batch)) continue;
 
             // Seed + 3 warmup + 10 timed
@@ -1969,16 +2319,30 @@ inline bool kawpow_occupancy_tune(TuningResult& result, const oroDeviceProp_t& p
         printf("\n");
         fflush(stdout);
     }
+    oroFreeAligned(validation_hash_alloc);
+    oroFreeAligned(validation_scratch_alloc);
+    if (n_tpb_candidates == 0) {
+        fprintf(stderr,
+            "[KawPow] GPU %d: no split TPB candidate passed CPU validation; autotune aborted\n",
+            device_id);
+        tune_scratch.free();
+        oroFreeAligned(bh_alloc);
+        oroFreeAligned(bt_alloc);
+        oroFreeAligned(bsol_alloc);
+        oroStreamDestroy(stream);
+        return false;
+    }
 
     // ---- 2D TPB × multiplier sweep helper ----
-    static constexpr int mult_candidates[] = {16, 32, 64, 128, 256, 512, 1024, 2048};
+    static constexpr int mult_candidates[] = {
+        16, 32, 64, 128, 256, 512, 1024, 2048, 4096, 8192
+    };
     static constexpr int n_mults = sizeof(mult_candidates) / sizeof(mult_candidates[0]);
-    constexpr double MAX_LAUNCH_SEC = 3.0;
+    constexpr double MAX_LAUNCH_SEC = 1.0;
 
     struct SweepWinner { int tpb; int bpc; int mult; double mhs; };
 
     auto run_2d_sweep = [&](oroFunction_t sweep_fn, const char* label) -> SweepWinner {
-        constexpr uint32_t threads_per_hash = 8u;  // 2-way: 16 threads per group, 2 hashes per group
         printf("[KawPow] GPU %d: 2D TPB x mult sweep — %s:\n", device_id, label);
         printf("  %6s", "tpb");
         for (int m : mult_candidates)
@@ -1987,6 +2351,7 @@ inline bool kawpow_occupancy_tune(TuningResult& result, const oroDeviceProp_t& p
         fflush(stdout);
 
         SweepWinner best = {tpb_candidates[0].tpb, tpb_candidates[0].bpc, 64, 0};
+        std::vector<SweepWinner> measured_candidates;
 
         for (int c = 0; c < n_tpb_candidates; c++) {
             int tbs = tpb_candidates[c].tpb;
@@ -2000,11 +2365,12 @@ inline bool kawpow_occupancy_tune(TuningResult& result, const oroDeviceProp_t& p
 
             for (int mult : mult_candidates) {
                 int trial_grid = bpc * CUs * mult;
-                uint64_t total_threads = (uint64_t)trial_grid * (uint64_t)tbs;
-                if (total_threads / threads_per_hash > UINT32_MAX) {
+                const uint64_t trial_batch64 = (uint64_t)trial_grid *
+                    kawpow_2way_hashes_per_block((uint32_t)tbs);
+                if (trial_batch64 > UINT32_MAX) {
                     printf("     -"); fflush(stdout); continue;
                 }
-                uint32_t trial_batch = (uint32_t)(total_threads / threads_per_hash);
+                uint32_t trial_batch = (uint32_t)trial_batch64;
                 double est_sec = (double)trial_batch * tpb_candidates[c].ns * 1e-9;
                 if (est_sec > MAX_LAUNCH_SEC) {
                     printf("     -"); fflush(stdout); continue;
@@ -2015,43 +2381,62 @@ inline bool kawpow_occupancy_tune(TuningResult& result, const oroDeviceProp_t& p
                     continue;
                 }
 
+                uint64_t trial_nonce = nonce;
                 auto trial_launch = [&]() {
                     kawpow_launch_split(
                         seed_fn, sweep_fn, final_fn,
-                        hdr, dag, nonce, trial_batch,
+                        hdr, dag, trial_nonce, trial_batch,
                         (uint64_t*)bt, bsol, nullptr, rh, l1,
                         tune_scratch.ptr,
                         trial_grid, tbs, best_seed_tpb, best_final_tpb,
                         stream);
+                    trial_nonce += trial_batch;
                 };
 
                 // 1 warmup
                 trial_launch();
                 oroStreamSynchronize(stream);
-
-                oroEvent_t ev0 = nullptr, ev1 = nullptr;
-                oroEventCreate(&ev0); oroEventCreate(&ev1);
-                oroEventRecord(ev0, stream);
-                trial_launch();
-                trial_launch();
-                trial_launch();
-                oroEventRecord(ev1, stream);
-                oroStreamSynchronize(stream);
-
-                float ms = 0.0f;
-                oroEventElapsedTime(&ms, ev0, ev1);
-                oroEventDestroy(ev0); oroEventDestroy(ev1);
-
-                double mhs = (ms > 0.0f)
-                    ? (double)(trial_batch * 3.0) / ((double)ms * 1e3)
-                    : 0.0;
+                double samples[3] = {};
+                bool valid_sample = true;
+                for (double& sample : samples) {
+                    oroMemset((oroDeviceptr)bsol, 0, 8);
+                    const auto begin = std::chrono::steady_clock::now();
+                    trial_launch();
+                    if (oroStreamSynchronize(stream) != oroSuccess) {
+                        valid_sample = false;
+                        break;
+                    }
+                    const double elapsed = std::chrono::duration<double>(
+                        std::chrono::steady_clock::now() - begin).count();
+                    if (elapsed <= 0.0) {
+                        valid_sample = false;
+                        break;
+                    }
+                    sample = (double)trial_batch / (elapsed * 1e6);
+                }
+                if (!valid_sample) {
+                    printf("  FAIL");
+                    fflush(stdout);
+                    tune_scratch.free();
+                    continue;
+                }
+                std::sort(std::begin(samples), std::end(samples));
+                const double mhs = samples[1];
+                const double actual_batch_ms = (mhs > 0.0)
+                    ? (double)trial_batch / (mhs * 1e3) : 1e9;
+                if (actual_batch_ms > MAX_LAUNCH_SEC * 1000.0) {
+                    printf("  >1s");
+                    fflush(stdout);
+                    tune_scratch.free();
+                    continue;
+                }
                 printf(" %5.2f", mhs);
                 fflush(stdout);
 
                 if (mhs > 0.0) {
                     if (mhs > row_best_mhs) { row_best_mhs = mhs; row_best_mult = mult; }
                     SweepWinner cand = {tbs, bpc, mult, mhs};
-                    if (mhs > best.mhs) { best = cand; }
+                    measured_candidates.push_back(cand);
                 }
                 tune_scratch.free();
             }
@@ -2062,8 +2447,27 @@ inline bool kawpow_occupancy_tune(TuningResult& result, const oroDeviceProp_t& p
             fflush(stdout);
         }
 
-        printf("  => %s 2D winner: TPB=%d, mult=%dx (%.2f MH/s)\n\n",
-               label, best.tpb, best.mult, best.mhs);
+        // A larger work batch amortizes host/launch overhead. Treat rates
+        // within 0.5% of the measured peak as equivalent, then prefer the
+        // largest candidate still estimated to finish within one second.
+        double peak_mhs = 0.0;
+        for (const auto& candidate : measured_candidates)
+            peak_mhs = std::max(peak_mhs, candidate.mhs);
+        uint64_t selected_batch = 0;
+        for (const auto& candidate : measured_candidates) {
+            if (candidate.mhs < peak_mhs * 0.995) continue;
+            const uint64_t batch = (uint64_t)candidate.bpc * (uint64_t)CUs *
+                (uint64_t)candidate.mult * kawpow_2way_hashes_per_block(
+                    (uint32_t)candidate.tpb);
+            if (batch > selected_batch) {
+                selected_batch = batch;
+                best = candidate;
+            }
+        }
+
+        printf("  => %s 2D winner: TPB=%d, mult=%dx, batch=%llu (%.2f MH/s; peak %.2f)\n\n",
+               label, best.tpb, best.mult,
+               (unsigned long long)selected_batch, best.mhs, peak_mhs);
         fflush(stdout);
         return best;
     };
@@ -2071,29 +2475,302 @@ inline bool kawpow_occupancy_tune(TuningResult& result, const oroDeviceProp_t& p
     // ---- Run 2D sweep for plain 2-way ----
     SweepWinner w = run_2d_sweep(pp_fn, "2Way");
 
+    // Screen every correctness-passed fused width/TPB pair, then spend the
+    // larger batch sweep on the best two TPBs for each width.
+    SweepWinner fused_winner{};
+    uint32_t fused_batch_winner = 0;
+    int fused_width_winner = 0;
+    int fused_tpb_winner = 256;
+    oroFunction_t fused_fn_winner = nullptr;
+    static constexpr uint32_t fused_batches[] = {
+        1u << 20, 1u << 21, 1u << 22, 1u << 23, 1u << 24, 1u << 25
+    };
+    constexpr uint32_t fused_screen_batch = 1u << 20;
+    printf("[KawPow] GPU %d: fused width x TPB scan (TPB 32..256):\n", device_id);
+    fflush(stdout);
+    for (int wi = 0; wi < KAWPOW_FUSED_WIDTH_COUNT; ++wi) {
+        const int width = KAWPOW_FUSED_WIDTHS[wi];
+        oroFunction_t fused_fn = kp->period_fused_kernels[0][wi];
+        if (!fused_fn) {
+            printf("  width=%d unavailable; skipped\n", width);
+            continue;
+        }
+
+        struct FusedScreen { int tpb; int active_blocks; double mhs; };
+        std::vector<FusedScreen> screens;
+        printf("  width=%d:", width);
+        for (int ti = 0; ti < KAWPOW_TPB_CANDIDATE_COUNT; ++ti) {
+            const int block = KAWPOW_TPB_CANDIDATES[ti];
+            if (!fused_validated[wi][ti]) {
+                printf(" %d=oracle-fail", block);
+                continue;
+            }
+            int active_blocks = 0;
+            oroModuleOccupancyMaxActiveBlocksPerMultiprocessor(
+                &active_blocks, fused_fn, block,
+                kawpow_shared_mem_fused_grouped(block));
+            if (active_blocks <= 0) {
+                printf(" %d=unsupported", block);
+                continue;
+            }
+
+            const int grid = kawpow_fused_grid_for_batch(fused_screen_batch, block);
+            uint64_t trial_nonce = nonce;
+            auto launch = [&]() {
+                const auto err = kawpow_launch_fused_grouped(
+                    fused_fn, hdr, dag, trial_nonce, fused_screen_batch, bt, bsol,
+                    nullptr, (uint32_t)kawpow_bench_block(), rh, l1,
+                    grid, stream, block);
+                if (err == oroSuccess) trial_nonce += fused_screen_batch;
+                return err;
+            };
+            bool valid_sample = launch() == oroSuccess &&
+                oroStreamSynchronize(stream) == oroSuccess;
+            double samples[3] = {};
+            for (double& sample : samples) {
+                if (!valid_sample) break;
+                oroMemset((oroDeviceptr)bsol, 0, 8);
+                const auto begin = std::chrono::steady_clock::now();
+                const auto err = launch();
+                if (err != oroSuccess || oroStreamSynchronize(stream) != oroSuccess) {
+                    valid_sample = false;
+                    break;
+                }
+                const double elapsed = std::chrono::duration<double>(
+                    std::chrono::steady_clock::now() - begin).count();
+                if (elapsed <= 0.0) {
+                    valid_sample = false;
+                    break;
+                }
+                sample = (double)fused_screen_batch / (elapsed * 1e6);
+            }
+            if (!valid_sample) {
+                printf(" %d=launch-fail", block);
+                continue;
+            }
+            std::sort(std::begin(samples), std::end(samples));
+            screens.push_back({block, active_blocks, samples[1]});
+            printf(" %d=%.2f", block, samples[1]);
+        }
+        printf(" MH/s\n");
+        fflush(stdout);
+        std::sort(screens.begin(), screens.end(),
+            [](const FusedScreen& a, const FusedScreen& b) {
+                return a.mhs > b.mhs;
+            });
+        if (screens.empty()) continue;
+
+        const int finalist_count = std::min<int>(2, (int)screens.size());
+        for (int fi = 0; fi < finalist_count; ++fi) {
+            const int block = screens[fi].tpb;
+            const int active_blocks = screens[fi].active_blocks;
+            double tpb_best_mhs = 0.0;
+            uint32_t tpb_best_batch = 0;
+            for (uint32_t batch : fused_batches) {
+                const double split_est_s = (w.mhs > 0.0)
+                    ? (double)batch / (w.mhs * 1e6) : 1e9;
+                if (split_est_s > 1.0) continue;
+                const int grid = kawpow_fused_grid_for_batch(batch, block);
+                double samples[3] = {};
+                bool valid_sample = true;
+                uint64_t trial_nonce = nonce;
+                for (int rep = 0; rep < 3 && valid_sample; ++rep) {
+                    auto launch = [&]() {
+                        const auto err = kawpow_launch_fused_grouped(
+                            fused_fn, hdr, dag, trial_nonce, batch, bt, bsol, nullptr,
+                            (uint32_t)kawpow_bench_block(), rh, l1,
+                            grid, stream, block);
+                        if (err == oroSuccess) trial_nonce += batch;
+                        return err;
+                    };
+                    if (launch() != oroSuccess || oroStreamSynchronize(stream) != oroSuccess) {
+                        valid_sample = false;
+                        break;
+                    }
+                    oroMemset((oroDeviceptr)bsol, 0, 8);
+                    const auto begin = std::chrono::steady_clock::now();
+                    const auto launch_err = launch();
+                    if (launch_err != oroSuccess || oroStreamSynchronize(stream) != oroSuccess) {
+                        valid_sample = false;
+                    } else {
+                        const double elapsed = std::chrono::duration<double>(
+                            std::chrono::steady_clock::now() - begin).count();
+                        if (elapsed > 0.0)
+                            samples[rep] = (double)batch / (elapsed * 1e6);
+                        else
+                            valid_sample = false;
+                    }
+                }
+                if (!valid_sample) {
+                    fprintf(stderr, "[KawPow] GPU %d: fused width %d TPB %d failed at batch=%u\n",
+                            device_id, width, block, batch);
+                    continue;
+                }
+                std::sort(std::begin(samples), std::end(samples));
+                const double mhs = samples[1];
+                printf("    TPB=%d batch=2^%d: %.2f MH/s [%.2f, %.2f, %.2f]\n",
+                       block, (int)std::log2((double)batch), mhs,
+                       samples[0], samples[1], samples[2]);
+                if (mhs > tpb_best_mhs) {
+                    tpb_best_mhs = mhs;
+                    tpb_best_batch = batch;
+                }
+            }
+            if (tpb_best_mhs > fused_winner.mhs) {
+                fused_winner = {block, active_blocks, 0, tpb_best_mhs};
+                fused_batch_winner = tpb_best_batch;
+                fused_width_winner = width;
+                fused_tpb_winner = block;
+                fused_fn_winner = fused_fn;
+            }
+        }
+    }
+
+    // Confirm the finalist with alternating paired events at the shared 2^22
+    // work anchor. This prevents small clock drift between the two sweeps from
+    // deciding which pipeline becomes the cached per-device default.
+    bool fused_confidently_faster = false;
+    double paired_median_delta = 0.0;
+    double paired_ci_low = 0.0;
+    double paired_ci_high = 0.0;
+    if (fused_batch_winner > 0 && w.mhs > 0.0 && fused_fn_winner) {
+        constexpr uint32_t pair_batch = 1u << 22;
+        const int split_block = w.tpb;
+        const int split_grid = kawpow_2way_grid_for_batch(
+            pair_batch, (uint32_t)split_block);
+        const int fused_grid = kawpow_fused_grid_for_batch(pair_batch, fused_tpb_winner);
+        double paired_delta[30] = {};
+        bool paired_ok = tune_scratch.ensure_exact(pair_batch);
+        printf("[KawPow] GPU %d: paired finalist check, batch=%u (30 alternating pairs)\n",
+               device_id, pair_batch);
+        fflush(stdout);
+
+        auto launch_split_pair = [&](uint64_t pair_nonce) {
+            kawpow_launch_split(seed_fn, pp_fn, final_fn,
+                hdr, dag, pair_nonce, pair_batch, bt, bsol, nullptr, rh, l1,
+                tune_scratch.ptr, split_grid, split_block,
+                best_seed_tpb, best_final_tpb, stream);
+        };
+        auto launch_fused_pair = [&](uint64_t pair_nonce) {
+            return kawpow_launch_fused_grouped(fused_fn_winner,
+                hdr, dag, pair_nonce, pair_batch, bt, bsol, nullptr,
+                (uint32_t)kawpow_bench_block(), rh, l1,
+                fused_grid, stream, fused_tpb_winner);
+        };
+        auto time_split_pair = [&](uint64_t pair_nonce, double& rate_mhs) {
+            oroMemset((oroDeviceptr)bsol, 0, 8);
+            const auto begin = std::chrono::steady_clock::now();
+            launch_split_pair(pair_nonce);
+            if (oroStreamSynchronize(stream) != oroSuccess) return false;
+            const double elapsed = std::chrono::duration<double>(
+                std::chrono::steady_clock::now() - begin).count();
+            if (elapsed <= 0.0) return false;
+            rate_mhs = (double)pair_batch / (elapsed * 1e6);
+            return true;
+        };
+        auto time_fused_pair = [&](uint64_t pair_nonce, double& rate_mhs) {
+            oroMemset((oroDeviceptr)bsol, 0, 8);
+            const auto begin = std::chrono::steady_clock::now();
+            const auto err = launch_fused_pair(pair_nonce);
+            if (err != oroSuccess || oroStreamSynchronize(stream) != oroSuccess)
+                return false;
+            const double elapsed = std::chrono::duration<double>(
+                std::chrono::steady_clock::now() - begin).count();
+            if (elapsed <= 0.0) return false;
+            rate_mhs = (double)pair_batch / (elapsed * 1e6);
+            return true;
+        };
+
+        for (int pair = 0; pair < 30 && paired_ok; ++pair) {
+            const uint64_t pair_nonce = nonce + (uint64_t)(pair + 1) * pair_batch;
+            const bool split_first = (pair & 1) == 0;
+            double split_mhs = 0.0, fused_mhs = 0.0;
+            if (split_first) {
+                paired_ok = time_split_pair(pair_nonce, split_mhs) &&
+                    time_fused_pair(pair_nonce, fused_mhs);
+            } else {
+                paired_ok = time_fused_pair(pair_nonce, fused_mhs) &&
+                    time_split_pair(pair_nonce, split_mhs);
+            }
+            if (paired_ok) {
+                paired_delta[pair] = 100.0 * (fused_mhs / split_mhs - 1.0);
+            }
+        }
+
+        if (paired_ok) {
+            std::sort(std::begin(paired_delta), std::end(paired_delta));
+            paired_median_delta = (paired_delta[14] + paired_delta[15]) * 0.5;
+
+            std::mt19937 rng((uint32_t)(0x4b50574fu + device_id));
+            std::uniform_int_distribution<int> pick(0, 29);
+            double bootstrap[2000] = {};
+            for (double& estimate : bootstrap) {
+                double resample[30];
+                for (double& value : resample)
+                    value = paired_delta[pick(rng)];
+                std::sort(std::begin(resample), std::end(resample));
+                estimate = (resample[14] + resample[15]) * 0.5;
+            }
+            std::sort(std::begin(bootstrap), std::end(bootstrap));
+            paired_ci_low = bootstrap[49];
+            paired_ci_high = bootstrap[1949];
+            fused_confidently_faster = paired_ci_low > 0.0;
+            printf("[KawPow] GPU %d: fused width %d paired delta median %+.2f%%, bootstrap 95%% CI [%+.2f%%, %+.2f%%]\n",
+                   device_id, fused_width_winner, paired_median_delta,
+                   paired_ci_low, paired_ci_high);
+        } else {
+            fprintf(stderr, "[KawPow] GPU %d: paired finalist check failed; keeping Split2Way\n",
+                    device_id);
+        }
+        fflush(stdout);
+    }
+
     // ---- Apply winner ----
+    result.tune_keys["kawpow_epoch"] =
+        ethash::get_epoch_number(kawpow_bench_block());
     result.tune_keys["seed_tpb"] = best_seed_tpb;
     result.tune_keys["final_tpb"] = best_final_tpb;
-    result.tune_keys["strategy"] = (int64_t)KawPowStrategy::Split2Way;
-    kp->best_strategy = KawPowStrategy::Split2Way;
-
-    pp_block = w.tpb;
-    pp_bpc = w.bpc;
-
-    // 2-way: each 16-thread group processes 2 hashes → /8u
-    int best_mult = w.mult;
-    int final_grid = pp_bpc * CUs * best_mult;
-    uint32_t final_batch = (uint32_t)final_grid * (uint32_t)pp_block / 8u;
-    result.block_size = pp_block;
-    result.num_blocks = final_grid;
-    result.batch_size = final_batch;
-    result.hashrate = w.mhs * 1e6;
-    result.batch_time_ms = (w.mhs > 0.0)
-        ? (double)final_batch / (w.mhs * 1e6) * 1000.0
-        : 0.0;
-    result.tune_keys["batch_mult"] = best_mult;
-    printf("[KawPow] GPU %d: Final config: Split2Way, block=%d, %dx mult, grid=%d, batch=%u (%.2f MH/s)\n",
-           device_id, pp_block, best_mult, final_grid, final_batch, w.mhs);
+    const bool choose_fused = fused_batch_winner > 0 && fused_confidently_faster;
+    if (choose_fused) {
+        const int grid = kawpow_fused_grid_for_batch(fused_batch_winner, fused_tpb_winner);
+        kp->best_strategy = KawPowStrategy::Fused;
+        result.tune_keys["strategy"] = (int64_t)KawPowStrategy::Fused;
+        result.tune_keys["fused_width"] = fused_width_winner;
+        result.tune_keys["fused_tpb"] = fused_winner.tpb;
+        result.tune_keys["fused_paired_delta_x100"] =
+            (int64_t)std::llround(paired_median_delta * 100.0);
+        result.tune_keys["fused_ci_low_x100"] =
+            (int64_t)std::llround(paired_ci_low * 100.0);
+        result.tune_keys["fused_ci_high_x100"] =
+            (int64_t)std::llround(paired_ci_high * 100.0);
+        result.tune_keys["batch_mult"] = 0;
+        result.block_size = fused_tpb_winner;
+        result.num_blocks = grid;
+        result.batch_size = fused_batch_winner;
+        result.hashrate = fused_winner.mhs * 1e6;
+        result.batch_time_ms = (double)fused_batch_winner / result.hashrate * 1000.0;
+        printf("[KawPow] GPU %d: Selected Fused width=%d TPB=%d grid=%d batch=%u (%.2f MH/s), split estimate %.2f MH/s\n",
+               device_id, fused_width_winner, result.block_size, result.num_blocks,
+               result.batch_size, fused_winner.mhs, w.mhs);
+    } else {
+        kp->best_strategy = KawPowStrategy::Split2Way;
+        result.tune_keys["strategy"] = (int64_t)KawPowStrategy::Split2Way;
+        pp_block = w.tpb;
+        pp_bpc = w.bpc;
+        int best_mult = w.mult;
+        int final_grid = pp_bpc * CUs * best_mult;
+        uint32_t final_batch = (uint32_t)final_grid *
+            kawpow_2way_hashes_per_block((uint32_t)pp_block);
+        result.block_size = pp_block;
+        result.num_blocks = final_grid;
+        result.batch_size = final_batch;
+        result.hashrate = w.mhs * 1e6;
+        result.batch_time_ms = (w.mhs > 0.0)
+            ? (double)final_batch / (w.mhs * 1e6) * 1000.0 : 0.0;
+        result.tune_keys["batch_mult"] = best_mult;
+        printf("[KawPow] GPU %d: Selected Split2Way block=%d, %dx mult, grid=%d, batch=%u (%.2f MH/s)\n",
+               device_id, pp_block, best_mult, final_grid, final_batch, w.mhs);
+    }
     fflush(stdout);
 
     oroFreeAligned(bh_alloc);
@@ -2103,6 +2780,27 @@ inline bool kawpow_occupancy_tune(TuningResult& result, const oroDeviceProp_t& p
     tune_scratch.free();
 
     return true;
+}
+
+inline bool kawpow_validate_tune_cache_epoch(
+    const TuningResult& result, const oroDeviceProp_t& props, int device_id)
+{
+    (void)props;
+    const auto it = result.tune_keys.find("kawpow_epoch");
+    if (it == result.tune_keys.end()) {
+        printf("[AUTOTUNE] GPU %d: KawPow cache has no measured epoch; re-tuning\n", device_id);
+        return false;
+    }
+
+    const int cached_epoch = (int)it->second;
+    const int current_epoch = ethash::get_epoch_number(kawpow_bench_block());
+    const bool compatible = kawpow_tune_epoch_cache_compatible(cached_epoch, current_epoch);
+    if (!compatible) {
+        printf("[AUTOTUNE] GPU %d: KawPow cache epoch %d is outside current epoch %d ±%d; re-tuning\n",
+               device_id, cached_epoch, current_epoch,
+               KAWPOW_TUNE_CACHE_EPOCH_TOLERANCE);
+    }
+    return compatible;
 }
 
 // Cleanup: free DAG + kernels for both live states
@@ -2118,6 +2816,9 @@ inline void kawpow_algo_data_cleanup(void* algo_data)
         for (int i = 0; i < kp->num_period_kernels; ++i) {
             if (kp->period_modules[i])
                 oroModuleUnload(kp->period_modules[i]);
+            for (int wi = 0; wi < KAWPOW_FUSED_WIDTH_COUNT; ++wi)
+                if (kp->period_fused_modules[i][wi])
+                    oroModuleUnload(kp->period_fused_modules[i][wi]);
         }
 
         if (kp->dag_gen_module)
@@ -2144,7 +2845,7 @@ inline bool kawpow_refresh_dag_gen_kernel(KawPowAlgoData* kp, int device_id, con
                                                    kp->compile_opts,
                                                    kp->compile_device_id);
         if (!dag_ck.function) {
-            fprintf(stderr, "[KawPow] GPU %d: %sDAG gen kernel reload failed\n", device_id, tag);
+            fprintf(stderr, "\n[KawPow] GPU %d: %sDAG gen kernel reload failed\n", device_id, tag);
             return false;
         }
 
@@ -2155,7 +2856,7 @@ inline bool kawpow_refresh_dag_gen_kernel(KawPowAlgoData* kp, int device_id, con
         kp->dag_gen_function = dag_ck.function;
         return true;
     } catch (const std::exception& e) {
-        fprintf(stderr, "[KawPow] GPU %d: %sDAG gen kernel reload failed: %s\n",
+        fprintf(stderr, "\n[KawPow] GPU %d: %sDAG gen kernel reload failed: %s\n",
                 device_id, tag, e.what());
         return false;
     }
@@ -2171,13 +2872,13 @@ inline bool kawpow_rebuild_dag(KawPowLiveState& ls, KawPowAlgoData* kp, int new_
 
     oroDeviceSynchronize();
 
-    printf("[KawPow] GPU %d: %sEpoch change %d -> %d, rebuilding DAG...\n",
+    printf("\n[KawPow] GPU %d: %sEpoch change %d -> %d, rebuilding DAG...\n",
            device_id, tag, ls.current_epoch, new_epoch);
     fflush(stdout);
 
     auto ctx = ethash::create_epoch_context(new_epoch);
     if (!ctx) {
-        fprintf(stderr, "[KawPow] GPU %d: Failed to create epoch context for epoch %d\n",
+        fprintf(stderr, "\n[KawPow] GPU %d: Failed to create epoch context for epoch %d\n",
                 device_id, new_epoch);
         return false;
     }
@@ -2200,82 +2901,40 @@ inline bool kawpow_rebuild_dag(KawPowLiveState& ls, KawPowAlgoData* kp, int new_
     {
         size_t free_mem, total_mem;
         oroMemGetInfo(&free_mem, &total_mem);
-        printf("[KawPow] GPU %d: %sDAG epoch %d: %u items (%.1f GB), VRAM: %.0f/%.0f MB free\n",
+        printf("\n[KawPow] GPU %d: %sDAG epoch %d: %u items (%.1f GB), VRAM: %.0f/%.0f MB free\n",
                device_id, tag, new_epoch, ls.dag_num_items,
                ls.dag_size_bytes / (1024.0 * 1024.0 * 1024.0),
                free_mem / (1024.0 * 1024.0), total_mem / (1024.0 * 1024.0));
         fflush(stdout);
     }
     if (!ls.alloc_dag(ls.dag_size_bytes, 1 << 20, device_id)) {
-        fprintf(stderr, "[KawPow] GPU %d: %sDAG alloc failed (%.1f GB)\n",
+        fprintf(stderr, "\n[KawPow] GPU %d: %sDAG alloc failed (%.1f GB)\n",
                 device_id, tag, ls.dag_size_bytes / (1024.0 * 1024.0 * 1024.0));
         return false;
     }
 
-    // Upload light cache
-    uint32_t num_cache_items = (uint32_t)ctx->light_cache_num_items;
-    size_t cache_bytes = (size_t)num_cache_items * 64;
-    uint32_t* d_light_cache = nullptr;
-    auto err = oroMalloc((oroDeviceptr*)&d_light_cache, cache_bytes);
-    if (err != oroSuccess) {
-        fprintf(stderr, "[KawPow] GPU %d: %sLight cache alloc failed: %s\n", device_id, tag, tnn_error_string(err));
-        ls.free_dag();
-        return false;
-    }
-    oroMemcpyHtoD((oroDeviceptr)d_light_cache, ctx->light_cache, cache_bytes);
-
-    printf("[KawPow] GPU %d: %sLight cache uploaded (%.1f MB, %u items)\n",
-           device_id, tag, cache_bytes / (1024.0 * 1024.0), num_cache_items);
-    fflush(stdout);
-
     // Launch DAG generation kernel
     if (!kawpow_refresh_dag_gen_kernel(kp, device_id, tag)) {
-        oroFree((oroDeviceptr)d_light_cache);
         ls.free_dag();
         return false;
     }
 
     oroFunction_t dag_fn = kp->dag_gen_function;
     if (!dag_fn) {
-        fprintf(stderr, "[KawPow] GPU %d: DAG gen kernel not available\n", device_id);
-        oroFree((oroDeviceptr)d_light_cache);
+        fprintf(stderr, "\n[KawPow] GPU %d: DAG gen kernel not available\n", device_id);
         ls.free_dag();
         return false;
     }
 
-    (void)oroGetLastError();
-
-    uint32_t dag_items = ls.dag_num_items;
-    int block_size = 256;
-    int grid_size = (dag_items + block_size - 1) / block_size;
-    void* dag_args[] = { &d_light_cache, &ls.d_dag, &num_cache_items, &dag_items };
-
-    auto t0 = std::chrono::steady_clock::now();
-    err = oroModuleLaunchKernel(dag_fn, grid_size, 1, 1, block_size, 1, 1,
-                                 0, nullptr, dag_args, nullptr);
-    if (err != oroSuccess) {
-        fprintf(stderr, "[KawPow] GPU %d: DAG gen launch failed: %s\n",
-                device_id, tnn_error_string(err));
-        oroFree((oroDeviceptr)d_light_cache);
-        ls.free_dag();
-        return false;
-    }
-    oroError_t sync_err = oroDeviceSynchronize();
-    auto t1 = std::chrono::steady_clock::now();
-    double gen_secs = std::chrono::duration<double>(t1 - t0).count();
-
-    if (sync_err != oroSuccess) {
-        fprintf(stderr, "[KawPow] GPU %d: %sDAG gen kernel error: %s\n",
-                device_id, tag, tnn_error_string(sync_err));
-        oroFree((oroDeviceptr)d_light_cache);
+    double gen_secs = 0.0;
+    if (!kawpow_generate_dag(dag_fn, *ctx, ls.d_dag, device_id,
+                             tag, &gen_secs)) {
         ls.free_dag();
         return false;
     }
 
-    printf("[KawPow] GPU %d: %sDAG generated in %.2fs\n", device_id, tag, gen_secs);
+    printf("\n[KawPow] GPU %d: %sDAG generated in %.2fs\n", device_id, tag, gen_secs);
     fflush(stdout);
-
-    oroFree((oroDeviceptr)d_light_cache);
 
     // L1 cache source is the first 16 KiB of the DAG allocation.
     ls.d_l1_cache = ls.d_dag;
@@ -2320,10 +2979,10 @@ inline bool kawpow_deps_changed(
         kp->pending_rebuild_epoch = new_epoch;
         kp->pending_rebuild_is_dev = is_dev;
         if (new_epoch != ls.current_epoch) {
-            printf("[KawPow] GPU %d: %sEpoch change %d -> %d — requesting context rebuild\n",
+            printf("\n[KawPow] GPU %d: %sEpoch change %d -> %d — requesting context rebuild\n",
                    device_id, is_dev ? "DEV " : "", ls.current_epoch, new_epoch);
         } else {
-            printf("[KawPow] GPU %d: %sMode change %s -> %s — requesting context rebuild\n",
+            printf("\n[KawPow] GPU %d: %sMode change %s -> %s — requesting context rebuild\n",
                    device_id, tag,
                    (!ls.current_mode_valid || !ls.current_is_dev) ? "USER" : "DEV",
                    is_dev ? "DEV" : "USER");
@@ -2337,7 +2996,7 @@ inline bool kawpow_deps_changed(
 
     int canonical_block = new_period * 3;
 
-    printf("[KawPow] GPU %d: %sPeriod change %d → %d, recompiling...\n",
+    printf("\n[KawPow] GPU %d: %sPeriod change %d → %d, recompiling...\n",
            device_id, tag, ls.current_period, new_period);
     fflush(stdout);
 
@@ -2353,7 +3012,7 @@ inline bool kawpow_deps_changed(
     auto ck = compiler.compile_from_source(src, name, "kawpow_hash_kernel",
                                             kp->compile_opts, kp->compile_device_id);
     if (!ck.function) {
-        fprintf(stderr, "[KawPow] GPU %d: %sFailed to compile period %d\n", device_id, tag, new_period);
+        fprintf(stderr, "\n[KawPow] GPU %d: %sFailed to compile period %d\n", device_id, tag, new_period);
         return false;
     }
 
@@ -2365,7 +3024,7 @@ inline bool kawpow_deps_changed(
     auto require_function = [&](oroFunction_t& out, const char* name) -> bool {
         oroError_t err = oroModuleGetFunction(&out, ck.module, name);
         if (err != oroSuccess || !out) {
-            fprintf(stderr, "[KawPow] GPU %d: %sMissing live kernel '%s' for period %d: %s\n",
+            fprintf(stderr, "\n[KawPow] GPU %d: %sMissing live kernel '%s' for period %d: %s\n",
                     device_id, tag, name, new_period, tnn_error_string(err));
             return false;
         }
@@ -2379,6 +3038,31 @@ inline bool kawpow_deps_changed(
         return false;
     }
 
+    oroModule_t fused_modules[KAWPOW_FUSED_WIDTH_COUNT] = {};
+    oroFunction_t fused_kernels[KAWPOW_FUSED_WIDTH_COUNT] = {};
+    for (int wi = 0; wi < KAWPOW_FUSED_WIDTH_COUNT; ++wi) {
+        const int width = KAWPOW_FUSED_WIDTHS[wi];
+        try {
+            std::vector<std::string> fused_opts = kp->compile_opts;
+            fused_opts.emplace_back("-DTNN_KAWPOW_FUSED_GROUPED=1");
+            std::string fused_src = kawpow_proggen::inject_fused_schedule(src, width);
+            kawpow_dump_fused_source_if_requested(fused_src, canonical_block, width);
+            auto fused_ck = compiler.compile_from_source(
+                fused_src, name + ".fused_w" + std::to_string(width),
+                "kawpow_hash_kernel_fused_grouped", fused_opts,
+                kp->compile_device_id);
+            fused_modules[wi] = fused_ck.module;
+            fused_kernels[wi] = fused_ck.function;
+            if (!fused_kernels[wi] && fused_modules[wi]) {
+                oroModuleUnload(fused_modules[wi]);
+                fused_modules[wi] = nullptr;
+            }
+        } catch (const std::exception& e) {
+            fprintf(stderr, "\n[KawPow] GPU %d: %sfused width %d unavailable for period %d: %s\n",
+                    device_id, tag, width, new_period, e.what());
+        }
+    }
+
     // All replacement symbols are valid; now swap out the previous live module.
     ls.free_module();
     ls.live_module = ck.module;
@@ -2387,6 +3071,10 @@ inline bool kawpow_deps_changed(
     ls.live_progpow_2way_kernel = progpow_2way_kernel;
     ls.live_progpow_4way_kernel = nullptr;
     ls.live_final_kernel = final_kernel;
+    for (int wi = 0; wi < KAWPOW_FUSED_WIDTH_COUNT; ++wi) {
+        ls.live_fused_modules[wi] = fused_modules[wi];
+        ls.live_fused_kernels[wi] = fused_kernels[wi];
+    }
 
     // Update the kernel map so execute_fn uses the new kernels
     kernels["kawpow_hash_kernel"] = ls.live_mono_kernel;
@@ -2397,11 +3085,16 @@ inline bool kawpow_deps_changed(
     kernels.erase("kawpow_progpow_kernel_4way");
     kernels["kawpow_final_kernel_reseed_seed64_digest"] = ls.live_final_kernel;
     kernels["kawpow_final_kernel"] = ls.live_final_kernel;
-
-    printf("[KawPow] GPU %d: %sRecompiled for period %d\n", device_id, tag, new_period);
-    fflush(stdout);
+    for (int wi = 0; wi < KAWPOW_FUSED_WIDTH_COUNT; ++wi) {
+        const std::string key = "kawpow_hash_kernel_fused_w" +
+            std::to_string(KAWPOW_FUSED_WIDTHS[wi]);
+        if (ls.live_fused_kernels[wi]) kernels[key] = ls.live_fused_kernels[wi];
+        else kernels.erase(key);
+    }
 
     ls.current_period = new_period;
+    printf("\n[KawPow] GPU %d: %sLoaded kernels for period %d\n", device_id, tag, new_period);
+    fflush(stdout);
     return true;
 }
 
@@ -2428,19 +3121,47 @@ inline bool kawpow_execute(
     uint32_t* l1_cache = ls.d_l1_cache;
 
     switch (strategy) {
+    case KawPowStrategy::Fused: {
+        const int width = (int)ctx.get_tune_key("fused_width", 2);
+        int wi = 1;
+        for (int i = 0; i < KAWPOW_FUSED_WIDTH_COUNT; ++i)
+            if (KAWPOW_FUSED_WIDTHS[i] == width) wi = i;
+        const std::string key = "kawpow_hash_kernel_fused_w" + std::to_string(width);
+        auto it = kernels.find(key);
+        if (it != kernels.end() && wi < KAWPOW_FUSED_WIDTH_COUNT) {
+            uint32_t block_number = kp->block_number;
+            auto err = kawpow_launch_fused_grouped(
+                it->second, header, dag, nonce_start, batch_size,
+                target, solutions, ctx.d_solution_flag, block_number,
+                result_hashes, l1_cache, ctx.num_blocks, ctx.stream,
+                ctx.block_size);
+            if (err == oroSuccess) return true;
+            fprintf(stderr, "\n[KawPow] GPU %d: fused width %d launch failed (%s); falling back to Split2Way\n",
+                    kp->compile_device_id, width,
+                    tnn_error_string(err));
+        } else {
+            fprintf(stderr, "\n[KawPow] GPU %d: fused width %d unavailable; falling back to Split2Way\n",
+                    kp->compile_device_id, width);
+        }
+        [[fallthrough]];
+    }
+    case KawPowStrategy::Fused2Way:
+        // Legacy tune-cache entries select the old one-pair schedule. Keep
+        // them safe by falling through to the validated split implementation.
+        [[fallthrough]];
     case KawPowStrategy::Split2Way: {
         auto it_seed = kernels.find("kawpow_seed_kernel_seed64");
         auto it_pp   = kernels.find("kawpow_progpow_kernel_2way_seed64_digest");
         auto it_fin  = kernels.find("kawpow_final_kernel_reseed_seed64_digest");
         if (it_seed == kernels.end() || it_pp == kernels.end() || it_fin == kernels.end()) {
-            fprintf(stderr, "[KawPow] GPU %d: Split2Way kernels not found in map (seed=%d pp=%d fin=%d)\n",
+            fprintf(stderr, "\n[KawPow] GPU %d: Split2Way kernels not found in map (seed=%d pp=%d fin=%d)\n",
                     kp->compile_device_id, it_seed != kernels.end(), it_pp != kernels.end(), it_fin != kernels.end());
             return false;
         }
 
         uint32_t* d_scratch = reinterpret_cast<uint32_t*>(ctx.d_scratch);
         if (!d_scratch) {
-            fprintf(stderr, "[KawPow] GPU %d: missing scratch buffer for batch=%u\n", kp->compile_device_id, batch_size);
+            fprintf(stderr, "\n[KawPow] GPU %d: missing scratch buffer for batch=%u\n", kp->compile_device_id, batch_size);
             return false;
         }
 
@@ -2507,7 +3228,10 @@ inline void kawpow_post_tune(const TuningResult& result,
     if (launches_per_report < 1) launches_per_report = 1;
     if (launches_per_report > 256) launches_per_report = 256;
 
-    const int report_chunks = (int)(BENCH_DURATION_S + 0.999);
+    const double launches_per_chunk_s =
+        (double)launches_per_report * batch_ms_est / 1000.0;
+    const int report_chunks = std::max(1,
+        (int)std::ceil(BENCH_DURATION_S / launches_per_chunk_s));
 
     printf("\n[KawPow] GPU %d: Sustained bench (%.0fs, %d programs, block=%d, batch=%u, report=%d launches)\n",
            device_id, BENCH_DURATION_S, kp->num_period_kernels,
@@ -2543,16 +3267,27 @@ inline void kawpow_post_tune(const TuningResult& result,
     uint32_t* result_hashes = nullptr;
     uint32_t* l1_cache = kp->live.d_l1_cache;
     uint32_t* d_solution_flag = nullptr;
+    const auto winning_strategy = static_cast<KawPowStrategy>(
+        result.tune_keys.count("strategy")
+            ? result.tune_keys.at("strategy")
+            : (int64_t)KawPowStrategy::Split2Way);
 
     // ---- Sustained bench with winning strategy ----
     int seed_tpb = result.tune_keys.count("seed_tpb") ? (int)result.tune_keys.at("seed_tpb") : 128;
     int final_tpb = result.tune_keys.count("final_tpb") ? (int)result.tune_keys.at("final_tpb") : 128;
 
-    printf("  Strategy: Split2Way\n");
+    const bool use_fused = winning_strategy == KawPowStrategy::Fused;
+    const int fused_width = (int)(result.tune_keys.count("fused_width")
+        ? result.tune_keys.at("fused_width") : 2);
+    int fused_width_index = 1;
+    for (int i = 0; i < KAWPOW_FUSED_WIDTH_COUNT; ++i)
+        if (KAWPOW_FUSED_WIDTHS[i] == fused_width) fused_width_index = i;
+    printf("  Strategy: %s%s\n", use_fused ? "Fused width=" : "Split2Way",
+           use_fused ? std::to_string(fused_width).c_str() : "");
     fflush(stdout);
 
     KawPowScratchBuffer bench_scratch;
-    if (!bench_scratch.ensure_exact(batch_size)) {
+    if (!use_fused && !bench_scratch.ensure_exact(batch_size)) {
         fprintf(stderr, "[KawPow] GPU %d: failed to alloc sustained bench scratch batch=%u\n",
                 device_id, batch_size);
         oroFree((oroDeviceptr)d_header);
@@ -2568,6 +3303,20 @@ inline void kawpow_post_tune(const TuningResult& result,
         int p = period_idx % num_kernels;
         period_idx++;
         block_number = kawpow_bench_block() + p * 3;
+
+        if (use_fused) {
+            oroFunction_t fused_kern = kp->period_fused_kernels[p][fused_width_index];
+            if (!fused_kern)
+                fused_kern = kp->period_fused_kernels[0][fused_width_index];
+            if (fused_kern) {
+                (void)kawpow_launch_fused_grouped(
+                    fused_kern, header, dag, nonce_start, batch_size,
+                    d_target, d_solutions, nullptr, block_number,
+                    result_hashes, l1_cache, grid, stream,
+                    result.block_size);
+            }
+            return; // never enter the split fallback without its scratch allocation
+        }
 
         oroFunction_t pp_kern = kp->period_progpow_2way_kernels[p];
         kawpow_launch_split(
@@ -2709,11 +3458,19 @@ inline void kawpow_post_tune(const TuningResult& result,
             oroModuleUnload(kp->period_modules[i]);
             kp->period_modules[i] = nullptr;
         }
+        for (int wi = 0; wi < KAWPOW_FUSED_WIDTH_COUNT; ++wi) {
+            if (kp->period_fused_modules[i][wi]) {
+                oroModuleUnload(kp->period_fused_modules[i][wi]);
+                kp->period_fused_modules[i][wi] = nullptr;
+            }
+        }
         kp->period_mono_kernels[i] = nullptr;
         kp->period_seed_kernels[i] = nullptr;
         kp->period_progpow_2way_kernels[i] = nullptr;
         kp->period_progpow_4way_kernels[i] = nullptr;
         kp->period_final_kernels[i] = nullptr;
+        for (int wi = 0; wi < KAWPOW_FUSED_WIDTH_COUNT; ++wi)
+            kp->period_fused_kernels[i][wi] = nullptr;
     }
     kp->num_period_kernels = 0;
 
@@ -2753,6 +3510,7 @@ inline bool kawpow_context_rebuild(
 
 inline AlgoConfig KAWPOW_CONFIG = {
     .name = "kawpow",
+    .tune_cache_version = 6,
     .source_path = "src/tnn_hip/crypto/kawpow/kawpow.hip",
     .source = hip_kawpow_source::SRC_TNN_HIP_CRYPTO_KAWPOW_KAWPOW_HIP_SOURCE.data(),
 
@@ -2784,7 +3542,7 @@ inline AlgoConfig KAWPOW_CONFIG = {
     .amd_blocks = {32, 1024, 32},
     .nvidia_blocks = {32, 1024, 32},
     .target_batch_time_ms = 200.0,
-    .max_batch_time_ms = 500.0,
+    .max_batch_time_ms = 1000.0,
     .min_batch_time_ms = 0.1,
     .enable_autotune = true,
     .autotune_warmup = 2,
@@ -2805,6 +3563,7 @@ inline AlgoConfig KAWPOW_CONFIG = {
     .source_transform_fn = kawpow_source_transform,
     .pre_tune_fn = kawpow_pre_tune,
     .occupancy_tune_fn = kawpow_occupancy_tune,
+    .tune_cache_validate_fn = kawpow_validate_tune_cache_epoch,
     .post_tune_fn = kawpow_post_tune,
     .algo_data_cleanup_fn = kawpow_algo_data_cleanup,
     .deps_changed_fn = kawpow_deps_changed,
