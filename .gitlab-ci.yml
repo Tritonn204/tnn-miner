@@ -189,6 +189,7 @@ build-hiveos-mmpos:
     - "[ -d ./libs ] && cp -r ./libs ./wrappers/hiveos+mmpos/tnn-miner/libs || true"
     - sed "s/^EXTERNAL_VERSION=custom/EXTERNAL_VERSION=$PACKAGE_VERSION/g" -i ./wrappers/hiveos+mmpos/tnn-miner/mmp-external.conf
     - chmod +x ./wrappers/hiveos+mmpos/tnn-miner/tnn-miner
+    - chmod +x ./wrappers/hiveos+mmpos/tnn-miner/h-config.sh
     - chmod +x ./wrappers/hiveos+mmpos/tnn-miner/h-run.sh
     - chmod +x ./wrappers/hiveos+mmpos/tnn-miner/h-stats.sh
     - chmod +x ./wrappers/hiveos+mmpos/tnn-miner/mmp-stats.sh
@@ -398,6 +399,9 @@ test-linux-amd64:
   #  - if: $CI_COMMIT_TAG                 # Run this job when a tag is created
   stage: test
   image: ubuntu:22.04
+  variables:
+    HIP_VISIBLE_DEVICES: "-1"
+    CUDA_VISIBLE_DEVICES: "-1"
   needs:
     - job: build-linux-amd64
       artifacts: true
