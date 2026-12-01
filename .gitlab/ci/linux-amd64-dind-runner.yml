@@ -1,0 +1,4 @@
+.linux-amd64-runner:
+  tags:
+    - linux
+    - amd64

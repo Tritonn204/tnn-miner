@@ -4,13 +4,19 @@ stages:
   - test
   - release
 
+# The dind runner template is the default. TNN_EXEC_SHELL must be a project,
+# group, or pipeline variable because include rules run before YAML variables.
+include:
+  - local: .gitlab/ci/linux-amd64-dind-runner.yml
+  - local: .gitlab/ci/linux-amd64-shell-runner.yml
+    rules:
+      - if: '$TNN_EXEC_SHELL == "true"'
+
 variables:
   RUNNER_SCRIPT_TIMEOUT: 40m
   DOCKER_TLS_CERTDIR: ""
   DOCKER_HOST: tcp://docker:2375
   FF_NETWORK_PER_BUILD: "true"
-  # Set to "true" to use the native Linux shell runner for amd64 build/test jobs.
-  TNN_EXEC_SHELL: "false"
   # No macOS runner currently available. Mac builds are opt-in, even on tags.
   TNN_BUILD_MAC: "false"
   TNN_BUILD_WIN: "true"
@@ -72,20 +78,6 @@ workflow:
     - echo ${time}
     - echo "started by ${GITLAB_USER_NAME} / @${GITLAB_USER_LOGIN}"
 
-.linux-amd64-runner:
-  rules:
-    - if: '$TNN_EXEC_SHELL == "true"'
-      variables:
-        TNN_EXEC_SHELL_TAG: "shell"
-    - when: on_success
-      variables:
-        TNN_EXEC_SHELL_TAG: "amd64"
-  tags:
-    - linux
-    - amd64
-    # The shell runner must also have this tag; the default rule reuses amd64.
-    - $TNN_EXEC_SHELL_TAG
-
 build-linux-amd64:
   extends:
     - .linux-amd64-runner
@@ -96,7 +88,7 @@ build-linux-amd64:
     TARGZ_FILE: "${LINUX_AMD64_TGZ}"
   before_script:
     - |
-      if [ "$TNN_EXEC_SHELL" = "true" ]; then
+      if [ "${TNN_EXEC_SHELL:-false}" = "true" ]; then
         echo "Using the native Linux shell runner"
       else
         until docker info; do sleep 1; done
@@ -106,7 +98,7 @@ build-linux-amd64:
       fi
   script:
     - |
-      if [ "$TNN_EXEC_SHELL" = "true" ]; then
+      if [ "${TNN_EXEC_SHELL:-false}" = "true" ]; then
         bash ./scripts/build_ci_linux.sh "$PACKAGE_VERSION" "$LINUX_AMD64_TGZ"
       else
         bash -c "./go-docker.sh orochi"
