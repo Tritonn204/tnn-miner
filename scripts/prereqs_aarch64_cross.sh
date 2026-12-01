@@ -31,9 +31,21 @@ $SUDO apt-get install -y --no-install-recommends \
   qemu-user \
   libc6-dev:arm64 \
   libssl-dev:arm64 \
-  libudns-dev:arm64 \
+  libudns-dev:amd64 \
+  libudns0:arm64 \
   libnuma-dev:arm64 \
   libsodium-dev:arm64
+
+udns_tmp=$(mktemp -d)
+trap 'rm -rf -- "$udns_tmp"' EXIT
+(
+  cd "$udns_tmp"
+  apt-get download libudns-dev:arm64
+)
+dpkg-deb -x "$udns_tmp"/libudns-dev_*_arm64.deb "$udns_tmp/arm64"
+$SUDO install -D -m 0644 \
+  "$udns_tmp/arm64/usr/lib/aarch64-linux-gnu/libudns.a" \
+  /usr/lib/aarch64-linux-gnu/libudns.a
 
 $SUDO update-alternatives --install /usr/bin/clang clang /usr/bin/clang-20 200 \
   --slave /usr/bin/clang++ clang++ /usr/bin/clang++-20
