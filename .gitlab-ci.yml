@@ -8,6 +8,7 @@ variables:
   RUNNER_SCRIPT_TIMEOUT: 40m
   DOCKER_TLS_CERTDIR: ""
   DOCKER_HOST: tcp://docker:2375
+  FF_NETWORK_PER_BUILD: "true"
   # No macOS runner currently available. Mac builds are opt-in, even on tags.
   TNN_BUILD_MAC: "false"
   TNN_BUILD_WIN: true
