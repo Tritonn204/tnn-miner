@@ -6,7 +6,13 @@ if [[ $# -ne 2 ]]; then
   exit 2
 fi
 
-for tool in cmake patchelf; do
+cmake_bin="${TNN_CMAKE_BIN:-cmake}"
+if ! command -v "$cmake_bin" >/dev/null 2>&1; then
+  echo "ERROR: CMake executable '$cmake_bin' was not found." >&2
+  exit 1
+fi
+
+for tool in patchelf; do
   if ! command -v "$tool" >/dev/null 2>&1; then
     echo "ERROR: '$tool' is required on the native Linux runner." >&2
     exit 1
@@ -24,11 +30,12 @@ package_dir=$(mktemp -d)
 trap 'rm -rf -- "$package_dir"' EXIT
 
 mkdir -p "$build_dir"
-cmake -S "$repo_root" -B "$build_dir" \
+"$cmake_bin" --version
+"$cmake_bin" -S "$repo_root" -B "$build_dir" \
   -DWITH_OROCHI=ON \
   -DWITH_HIP=OFF \
   "-DTNN_VERSION=$1"
-cmake --build "$build_dir" --parallel "$(nproc)"
+"$cmake_bin" --build "$build_dir" --parallel "$(nproc)"
 
 if [[ ! -x "$build_dir/tnn-miner" ]]; then
   echo "ERROR: expected build output '$build_dir/tnn-miner' was not created." >&2
