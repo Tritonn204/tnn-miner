@@ -20,7 +20,6 @@ variables:
   # No macOS runner currently available. Mac builds are opt-in, even on tags.
   TNN_BUILD_MAC: "false"
   TNN_BUILD_WIN: "true"
-  TNN_EXEC_SHELL: "true"
   PACKAGE_VERSION: "0.9.1"
   CMAKE_ARGS: "-DWITH_HIP=OFF"
   LINUX_AMD64_TGZ: "Tnn-miner-amd64-${PACKAGE_VERSION}.tar.gz"
