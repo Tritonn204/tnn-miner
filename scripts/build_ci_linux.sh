@@ -37,15 +37,22 @@ mkdir -p "$build_dir"
   "-DTNN_VERSION=$1"
 "$cmake_bin" --build "$build_dir" --parallel "$(nproc)"
 
-if [[ ! -x "$build_dir/tnn-miner" ]]; then
-  echo "ERROR: expected build output '$build_dir/tnn-miner' was not created." >&2
+output_dir="$build_dir"
+if [[ -x "$build_dir/bin/tnn-miner" ]]; then
+  output_dir="$build_dir/bin"
+elif [[ ! -x "$build_dir/tnn-miner" ]]; then
+  echo "ERROR: expected tnn-miner in '$build_dir' or '$build_dir/bin'." >&2
   exit 1
 fi
 
 libs_dir="$package_dir/libs"
 mkdir -p "$libs_dir" "$package_dir/tunes"
-cp "$build_dir/tnn-miner" "$package_dir/"
-cp -a "$build_dir/tunes/." "$package_dir/tunes/"
+cp "$output_dir/tnn-miner" "$package_dir/"
+if [[ -d "$output_dir/tunes" ]]; then
+  cp -a "$output_dir/tunes/." "$package_dir/tunes/"
+elif [[ -d "$build_dir/tunes" ]]; then
+  cp -a "$build_dir/tunes/." "$package_dir/tunes/"
+fi
 lib_dirs=()
 for dir in \
   /opt/rocm/lib \
