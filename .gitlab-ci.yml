@@ -9,9 +9,11 @@ variables:
   DOCKER_TLS_CERTDIR: ""
   DOCKER_HOST: tcp://docker:2375
   FF_NETWORK_PER_BUILD: "true"
+  # Set to "true" to use the native Linux shell runner for amd64 build/test jobs.
+  TNN_EXEC_SHELL: "false"
   # No macOS runner currently available. Mac builds are opt-in, even on tags.
   TNN_BUILD_MAC: "false"
-  TNN_BUILD_WIN: true
+  TNN_BUILD_WIN: "true"
   PACKAGE_VERSION: "0.9.1"
   CMAKE_ARGS: "-DWITH_HIP=OFF"
   LINUX_AMD64_TGZ: "Tnn-miner-amd64-${PACKAGE_VERSION}.tar.gz"
@@ -70,25 +72,47 @@ workflow:
     - echo ${time}
     - echo "started by ${GITLAB_USER_NAME} / @${GITLAB_USER_LOGIN}"
 
-build-linux-amd64:
-  image: docker:28
-  stage: build
+.linux-amd64-runner:
+  rules:
+    - if: '$TNN_EXEC_SHELL == "true"'
+      variables:
+        TNN_EXEC_SHELL_TAG: "shell"
+    - when: on_success
+      variables:
+        TNN_EXEC_SHELL_TAG: "amd64"
   tags:
     - linux
     - amd64
+    # The shell runner must also have this tag; the default rule reuses amd64.
+    - $TNN_EXEC_SHELL_TAG
+
+build-linux-amd64:
+  extends:
+    - .linux-amd64-runner
+  image: docker:28
+  stage: build
   variables:
     CMAKE_ARGS: "${CMAKE_ARGS}"
     TARGZ_FILE: "${LINUX_AMD64_TGZ}"
   before_script:
-    - until docker info; do sleep 1; done
-    - chmod +x *.sh
-    - ls -la *.sh
-    - apk add bash
+    - |
+      if [ "$TNN_EXEC_SHELL" = "true" ]; then
+        echo "Using the native Linux shell runner"
+      else
+        until docker info; do sleep 1; done
+        chmod +x *.sh
+        ls -la *.sh
+        apk add bash
+      fi
   script:
-    #- docker buildx build --platform=linux/amd64 --build-arg PACKAGE_VERSION=${PACKAGE_VERSION} --build-arg TARGZ_FILE=${LINUX_AMD64_TGZ} --build-arg CMAKE_ARGS=${CMAKE_ARGS} -f docker/Dockerfile.ubu . --output ./
-    - bash -c "./go-docker.sh orochi"
-    - export HIVEOS_MMPOS_AMD64_TGZ="tnn-miner-${PACKAGE_VERSION//-/.}.hiveos_mmpos.amd64.tar.gz"
-    - echo "HIVEOS_MMPOS_AMD64_TGZ=$HIVEOS_MMPOS_AMD64_TGZ" >> linux-amd64-job.env
+    - |
+      if [ "$TNN_EXEC_SHELL" = "true" ]; then
+        bash ./scripts/build_ci_linux.sh "$PACKAGE_VERSION" "$LINUX_AMD64_TGZ"
+      else
+        bash -c "./go-docker.sh orochi"
+      fi
+      HIVEOS_MMPOS_AMD64_TGZ="tnn-miner-${PACKAGE_VERSION//-/.}.hiveos_mmpos.amd64.tar.gz"
+      echo "HIVEOS_MMPOS_AMD64_TGZ=$HIVEOS_MMPOS_AMD64_TGZ" >> linux-amd64-job.env
   after_script:
     - echo "LINUX_AMD64_BUILD_JOB_ID=$CI_JOB_ID" >> linux-amd64-job.env
   artifacts:
@@ -161,6 +185,8 @@ build-linux-amd64:
       #   - --tls=false
 
 build-hiveos-mmpos:
+  extends:
+    - .linux-amd64-runner
   needs:
     - build-linux-amd64
   stage: wrap
@@ -374,6 +400,8 @@ build-macos-aarch64:
 
 # run tests using the binary built before
 test-linux-amd64:
+  extends:
+    - .linux-amd64-runner
   #rules:
   #  - if: $CI_COMMIT_TAG                 # Run this job when a tag is created
   stage: test
@@ -381,9 +409,6 @@ test-linux-amd64:
   needs:
     - job: build-linux-amd64
       artifacts: true
-  tags:
-    - linux
-    - amd64
   before_script:
     - ls -la ./
   script:
