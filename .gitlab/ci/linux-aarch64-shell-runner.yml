@@ -1,0 +1,5 @@
+.linux-aarch64-runner:
+  tags:
+    - linux
+    - amd64
+    - shell

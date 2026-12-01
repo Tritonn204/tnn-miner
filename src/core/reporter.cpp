@@ -39,6 +39,14 @@ int update_handler(const boost::system::error_code& error)
     reportCounter++;
 
     auto now = std::chrono::steady_clock::now();
+#ifdef TNN_HIP
+    static clock::time_point last_gpu_detail_print{};
+    static bool has_printed_gpu_details = false;
+    const bool print_gpu_details =
+        !has_printed_gpu_details ||
+        now - last_gpu_detail_print >= std::chrono::seconds(30);
+#endif
+
     auto daysUp    = std::chrono::duration_cast<std::chrono::hours>(now - g_start_time).count() / 24;
     auto hoursUp   = std::chrono::duration_cast<std::chrono::hours>(now - g_start_time).count() % 24;
     auto minutesUp = std::chrono::duration_cast<std::chrono::minutes>(now - g_start_time).count() % 60;
@@ -167,7 +175,8 @@ int update_handler(const boost::system::error_code& error)
         
         // GPU hashrates
 #ifdef TNN_HIP
-        if (gpuMine) {
+        bool printed_device_detail = false;
+        if (gpuMine && print_gpu_details) {
             setcolor(BRIGHT_YELLOW);
 
             for (int i = 0; i < HIP_deviceCount; i++) {
@@ -190,6 +199,7 @@ int update_handler(const boost::system::error_code& error)
                             gpu_hashrates[i], units[gpu_unit_indices[i]].c_str(), rate_suffix(rateUnit),
                             watts, eff, units[effUnit].c_str(), efficiency_suffix(rateUnit),
                             a, r);
+                        printed_device_detail = true;
                         continue;
                     }
                 }
@@ -198,10 +208,13 @@ int update_handler(const boost::system::error_code& error)
                     i, HIP_pcieID[i].c_str(), HIP_names[i].c_str(),
                     gpu_hashrates[i], units[gpu_unit_indices[i]].c_str(), rate_suffix(rateUnit),
                     a, r);
+                printed_device_detail = true;
             }
 
             fflush(stdout);
             setcolor(BRIGHT_WHITE);
+            last_gpu_detail_print = now;
+            has_printed_gpu_details = true;
         }
 #endif
 
@@ -213,9 +226,12 @@ int update_handler(const boost::system::error_code& error)
             setcolor(BRIGHT_CYAN);
             printf("\n[ CPU | %lf%s%s | A:%d R:%d ]",
                 hashrate, units[unitIdx].c_str(), rate_suffix(rateUnit), cpuA, cpuR);
+            printed_device_detail = true;
             fflush(stdout);
             setcolor(BRIGHT_WHITE);
         }
+
+        if (printed_device_detail) printf("\n");
 #endif
 
         // Compute aggregate hashrate for status line (CPU + GPU)
@@ -259,8 +275,7 @@ int update_handler(const boost::system::error_code& error)
 
         // Overall status line
         setcolor(BRIGHT_WHITE);
-        if (!gpuMine) std::cout << "\r";
-        else std::cout << "\n";
+        std::cout << "\r";
 
         std::cout << std::setw(2) << std::setfill('0') << consoleLine << versionString << " " << std::flush;
         setcolor(CYAN);

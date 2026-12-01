@@ -6,9 +6,14 @@ stages:
 
 # The dind runner template is the default. TNN_EXEC_SHELL must be a project,
 # group, or pipeline variable because include rules run before YAML variables.
+# TNN_AARCH64_CROSS_COMPILE independently selects the AArch64 cross-build path.
 include:
   - local: .gitlab/ci/linux-amd64-dind-runner.yml
   - local: .gitlab/ci/linux-amd64-shell-runner.yml
+    rules:
+      - if: '$TNN_EXEC_SHELL == "true"'
+  - local: .gitlab/ci/linux-aarch64-dind-runner.yml
+  - local: .gitlab/ci/linux-aarch64-shell-runner.yml
     rules:
       - if: '$TNN_EXEC_SHELL == "true"'
 
@@ -20,6 +25,7 @@ variables:
   # No macOS runner currently available. Mac builds are opt-in, even on tags.
   TNN_BUILD_MAC: "false"
   TNN_BUILD_WIN: "true"
+  TNN_AARCH64_CROSS_COMPILE: "false"
   PACKAGE_VERSION: "0.9.1"
   CMAKE_ARGS: "-DWITH_HIP=OFF"
   LINUX_AMD64_TGZ: "Tnn-miner-amd64-${PACKAGE_VERSION}.tar.gz"
@@ -334,24 +340,36 @@ build-windows:
 #       dotenv: win-hip-nvidia-job.env
 
 build-linux-aarch64:
+  extends:
+    - .linux-aarch64-runner
   image: docker:28
   stage: build
-  tags:
-    - linux
-    - aarch64
   variables:
     CMAKE_ARGS: "${CMAKE_ARGS}"
     TARGZ_FILE: "${LINUX_ARM64_TGZ}"
     CPU_ARCHTARGET: "armv8-a+crypto"
   before_script:
-    - until docker info; do sleep 1; done
-    - chmod +x *.sh
-    - ls -la *.sh
-    - apk add bash
+    - |
+      if [ "${TNN_AARCH64_CROSS_COMPILE:-false}" = "true" ]; then
+        if [ "${TNN_EXEC_SHELL:-false}" != "true" ]; then
+          echo "TNN_AARCH64_CROSS_COMPILE=true requires TNN_EXEC_SHELL=true." >&2
+          exit 1
+        fi
+        echo "Using the native AArch64 cross-compile toolchain"
+      else
+        until docker info; do sleep 1; done
+        chmod +x *.sh
+        ls -la *.sh
+        apk add bash
+      fi
   script:
-    - docker buildx ls
-    #- docker buildx build --platform=linux/arm64 --build-arg PACKAGE_VERSION=${PACKAGE_VERSION} --build-arg TARGZ_FILE=${LINUX_ARM64_TGZ} --build-arg CMAKE_ARGS=${CMAKE_ARGS} -f docker/Dockerfile.ubu . --output ./
-    - bash -c "./go-docker.sh arm64"
+    - |
+      if [ "${TNN_AARCH64_CROSS_COMPILE:-false}" = "true" ]; then
+        bash ./scripts/build_ci_aarch64.sh "$PACKAGE_VERSION" "$LINUX_ARM64_TGZ"
+      else
+        docker buildx ls
+        bash -c "./go-docker.sh arm64"
+      fi
   after_script:
     - echo "LINUX_ARM64_BUILD_JOB_ID=$CI_JOB_ID" >> linux-arm64-job.env
   artifacts:
@@ -415,22 +433,38 @@ test-linux-amd64:
 
 # run tests using the binary built before
 test-linux-aarch64:
+  extends:
+    - .linux-aarch64-runner
   #rules:
   #  - if: $CI_COMMIT_TAG                 # Run this job when a tag is created
   stage: test
   needs:
     - job: build-linux-aarch64
       artifacts: true
-  tags:
-    - linux
-    - aarch64
   before_script:
     - ls -la ./
   script:
-    - tar -xvf ./${LINUX_ARM64_TGZ}
-    - ./tnn-miner-cpu --test-dero --quiet
-    - ./tnn-miner-cpu --test-spectre --quiet
-    - ./tnn-miner-cpu --test-xelis --quiet
+    - |
+      tar -xvf "./${LINUX_ARM64_TGZ}"
+      if [ "${TNN_AARCH64_CROSS_COMPILE:-false}" = "true" ]; then
+        if [ "${TNN_EXEC_SHELL:-false}" != "true" ]; then
+          echo "TNN_AARCH64_CROSS_COMPILE=true requires TNN_EXEC_SHELL=true." >&2
+          exit 1
+        fi
+        qemu-aarch64 -cpu max -L / \
+          -E LD_LIBRARY_PATH=/usr/lib/aarch64-linux-gnu:/lib/aarch64-linux-gnu \
+          ./tnn-miner-cpu --test-dero --quiet
+        qemu-aarch64 -cpu max -L / \
+          -E LD_LIBRARY_PATH=/usr/lib/aarch64-linux-gnu:/lib/aarch64-linux-gnu \
+          ./tnn-miner-cpu --test-spectre --quiet
+        qemu-aarch64 -cpu max -L / \
+          -E LD_LIBRARY_PATH=/usr/lib/aarch64-linux-gnu:/lib/aarch64-linux-gnu \
+          ./tnn-miner-cpu --test-xelis --quiet
+      else
+        ./tnn-miner-cpu --test-dero --quiet
+        ./tnn-miner-cpu --test-spectre --quiet
+        ./tnn-miner-cpu --test-xelis --quiet
+      fi
 
 # run tests using the binary built before
 test-macos-aarch64:

@@ -1,0 +1,4 @@
+.linux-aarch64-runner:
+  tags:
+    - linux
+    - aarch64
